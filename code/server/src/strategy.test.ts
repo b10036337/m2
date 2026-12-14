@@ -1,15 +1,19 @@
-// Unit tests for 策略一 / 策略二 (MA5/MA10/MA20 threshold strategies)
-// and their ER-masked (ER遮罩過濾) forms.
-//   策略一: flat + tick > MAX(MA5,MA10,MA20) buys, holding + tick <
-//     MIN(...) closes.
-//   策略二: flat buys only on an upward cross of MIN(...) (previous
-//     tick below its MIN, this tick above its MIN) — merely being
-//     above MIN does not buy, so an exit inside the band is not
-//     immediately re-bought; holding closes only on a downward cross
-//     of MAX (previous tick above its MAX, this tick below its MAX) —
-//     merely being below MAX does not close, so an in-band entry
-//     (MIN < price < MAX) holds until price first trades above MAX
-//     and crosses back below. The entry tick never exits.
+// Unit tests for 策略一 / 策略二 (fixed MAX/MIN threshold strategies)
+// and their ER-masked (ER遮罩過濾) forms. Thresholds are fixed before
+// the bucket starts: MAX/MIN = max/min of the means of the last
+// 4/9/19 completed closes (equivalent to tick vs forming-bar
+// MA5/MA10/MA20, but the threshold never moves with the tick).
+//   策略一 (state trigger): flat + tick > MAX buys, holding + tick <
+//     MIN closes.
+//   策略二 (crossing trigger): flat buys only on an upward cross of
+//     MIN (previous tick < MIN and this tick > MIN, same fixed MIN) —
+//     merely being above MIN does not buy, so an exit inside the band
+//     is not immediately re-bought; holding closes only on a downward
+//     cross of MAX (previous tick > MAX and this tick < MAX, same
+//     fixed MAX) — merely being below MAX does not close, so an
+//     in-band entry (MIN < price < MAX) holds until price first
+//     trades above MAX and crosses back below. The entry tick never
+//     exits.
 //   ER-masked: long only, entries gated on the previous trading
 //     day's daily ER20 > 0.2 (ER exactly 0.2 or unknown blocks entry;
 //     a blocked 策略二 cross is consumed), exits by the plain variant
@@ -18,8 +22,12 @@
 //   Combo-masked （策略二 only): the gate additionally needs the
 //     previous day's daily CHOP14 < 50 and 5-bar overlap < 0.6
 //     (equality or unknown blocks); exits unchanged.
-// Equality never triggers; no trading before MA20 warm-up (19 completed
-// closes + forming bar). Run: bun test server/src/strategy.test.ts
+//   策略一+ER+停損300 (default exit mode): holding tick <= entry-300
+//     exits, whichever of the stop and tick < MIN is reached first;
+//     after the exit the state trigger may re-enter on a later tick.
+// Equality never triggers; no trading before 19 completed closes
+// exist (previous tick price is tracked through warm-up).
+// Run: bun test server/src/strategy.test.ts
 import { describe, expect, test } from "bun:test";
 import type { Bar } from "./indicators";
 import {
@@ -31,6 +39,7 @@ import {
   makePrevDayGateLookup,
   simulateBars,
   simulateBarsErMasked,
+  STOP_LOSS_POINTS,
   type GateValues,
   type StrategyTick,
 } from "./strategy";
@@ -47,12 +56,13 @@ const erGateByDay =
     return er === undefined ? null : { er, chop: null, overlap: null };
   };
 
-// 19 completed closes: ten 120s then nine 100s. At tick price 101 the
-// MAs are MA5 100.2 / MA10 100.1 / MA20 110.05, so MIN = 100.1 and
-// MAX = 110.05 — price 101 sits inside the band (above MIN, below MAX).
-// At tick price 99, MIN = 99.8, so 99 is below MIN: a 99 -> 101 tick
-// pair is an upward cross of MIN (策略二 entry), while a lone 101 with
-// no below-MIN previous tick never enters.
+// 19 completed closes: ten 120s then nine 100s. Fixed thresholds for
+// the next bucket: mean4 = mean9 = 100, mean19 = 2100/19 ≈ 110.526,
+// so MIN = 100 and MAX ≈ 110.526 — price 101 sits inside the band
+// (above MIN, below MAX), 99 is below MIN: a 99 -> 101 tick pair is
+// an upward cross of MIN (策略二 entry), while a lone 101 whose
+// previous tick (seeded from the last completed close, 100) is not
+// below MIN never enters.
 const BAND_PREV = [...Array(10).fill(120), ...Array(9).fill(100)] as number[];
 const FLAT_PREV = Array(19).fill(100) as number[];
 
@@ -63,40 +73,40 @@ function tick(price: number, day = "2026-01-05", bucketS = 1000): StrategyTick {
 describe("策略二 (upward cross of MIN enters, downward cross of MAX exits)", () => {
   test("above MIN without a cross does not enter; upward cross enters in-band and holds below MAX", () => {
     const s = createStrategyState(BAND_PREV);
-    // 101 > MIN 100.1 but there is no previous tick below MIN: no buy.
+    // 101 > MIN 100 but the previous tick (100) is not below MIN: no buy.
     expect(applyStrategyTick(s, tick(101), 2)).toBe(false);
     expect(s.trades).toHaveLength(0);
-    // Dip below MIN (99 < 99.8), then cross back above: entry.
+    // Dip below MIN (99 < 100), then cross back above: entry.
     expect(applyStrategyTick(s, tick(99), 2)).toBe(false);
     expect(applyStrategyTick(s, tick(101), 2)).toBe(true);
     expect(s.open?.entryPrice).toBe(101);
-    expect(s.open?.entryThreshold).toBeCloseTo(100.1); // MIN MA
+    expect(s.open?.entryThreshold).toBeCloseTo(100); // fixed MIN
     expect(s.open?.exitPrice).toBeNull();
-    // Still below MAX (110.05) but no cross: previous tick was never
+    // Still below MAX (≈110.526) but no cross: previous tick was never
     // above MAX, so the position stays open.
     expect(applyStrategyTick(s, tick(101), 2)).toBe(false);
     expect(s.open).not.toBeNull();
     // Even dropping straight through the band below MIN does not exit.
     expect(applyStrategyTick(s, tick(90), 2)).toBe(false);
     expect(s.open).not.toBeNull();
-    // Trade above MAX (112 > 110.6), then cross back below: exit.
+    // Trade above MAX (112 > 110.526), then cross back below: exit.
     expect(applyStrategyTick(s, tick(112), 2)).toBe(false);
-    expect(applyStrategyTick(s, tick(110), 2)).toBe(true); // < MAX 110.5
+    expect(applyStrategyTick(s, tick(110), 2)).toBe(true); // < MAX ≈110.526
     expect(s.open).toBeNull();
     expect(s.trades).toHaveLength(1);
     expect(s.trades[0]?.exitPrice).toBe(110);
-    expect(s.trades[0]?.exitThreshold).toBeCloseTo(110.5); // MAX MA
+    expect(s.trades[0]?.exitThreshold).toBeCloseTo(2100 / 19); // fixed MAX
     expect(s.trades[0]?.side).toBe("long");
   });
 
   test("price above MAX after entry stays in until it falls below MAX", () => {
     const s = createStrategyState(BAND_PREV);
     applyStrategyTick(s, tick(99), 2); // below MIN: arms the cross
-    applyStrategyTick(s, tick(111), 2); // upward cross of MIN: entry (also > MAX 110.55)
+    applyStrategyTick(s, tick(111), 2); // upward cross of MIN: entry (also > MAX)
     expect(s.open?.entryPrice).toBe(111);
     expect(applyStrategyTick(s, tick(112), 2)).toBe(false); // still > MAX
     expect(s.open).not.toBeNull();
-    expect(applyStrategyTick(s, tick(110), 2)).toBe(true); // < MAX 110.5
+    expect(applyStrategyTick(s, tick(110), 2)).toBe(true); // < MAX ≈110.526
     expect(s.trades[0]?.exitPrice).toBe(110);
   });
 
@@ -107,7 +117,7 @@ describe("策略二 (upward cross of MIN enters, downward cross of MAX exits)", 
     applyStrategyTick(s, tick(112), 2); // above MAX
     expect(applyStrategyTick(s, tick(110), 2)).toBe(true); // downward cross: exit
     expect(s.open).toBeNull();
-    // Still above MIN (111 > 101.1) but the previous tick was never
+    // Still above MIN (111 > 100) but the previous tick was never
     // below MIN: no immediate re-entry (the 2026-01-22 case).
     expect(applyStrategyTick(s, tick(111), 2)).toBe(false);
     expect(s.open).toBeNull();
@@ -129,9 +139,8 @@ describe("策略二 (upward cross of MIN enters, downward cross of MAX exits)", 
     const s = createStrategyState(BAND_PREV);
     applyStrategyTick(s, tick(99), 2); // below MIN
     applyStrategyTick(s, tick(101), 2); // upward cross: entry
-    // p with (2100 + p) / 20 = p makes MA20 (= MAX here) exactly p:
-    // touching MAX is not above it, so dropping below next tick is
-    // not a cross either.
+    // p = 2100/19 is exactly the fixed MAX (mean19): touching MAX is
+    // not above it, so dropping below next tick is not a cross.
     const p = 2100 / 19;
     expect(applyStrategyTick(s, tick(p), 2)).toBe(false);
     expect(applyStrategyTick(s, tick(110), 2)).toBe(false);
@@ -142,10 +151,35 @@ describe("策略二 (upward cross of MIN enters, downward cross of MAX exits)", 
     expect(s.open).toBeNull();
   });
 
-  test("no trading before MA20 warm-up", () => {
+  test("no trading before 19 completed closes", () => {
     const s = createStrategyState(Array(18).fill(100) as number[]);
     expect(applyStrategyTick(s, tick(1000), 2)).toBe(false);
     expect(s.trades).toHaveLength(0);
+  });
+
+  test("first tick of a bucket crosses against the new fixed threshold (previous tick = previous bucket's last tick)", () => {
+    // Bucket 1 thresholds from BAND_PREV: MIN 100 / MAX ≈110.526.
+    // A 99 tick is below MIN; it also becomes bucket 1's close.
+    const s = createStrategyState(BAND_PREV);
+    expect(applyStrategyTick(s, tick(99, "2026-01-05", 1000), 2)).toBe(false);
+    // Bucket 2 completed closes drop the oldest 120 and append 99:
+    // mean4 = (100*3+99)/4 = 99.75, mean9 = (100*8+99)/9 ≈ 99.889,
+    // mean19 = (120*9+100*9+99)/19 ≈ 109.421, so fixed MIN = 99.75.
+    // Previous tick 99 < 99.75 and this tick 101 > 99.75: entry on
+    // the bucket's first tick, judged against the NEW threshold.
+    expect(applyStrategyTick(s, tick(101, "2026-01-06", 2000), 2)).toBe(true);
+    expect(s.open?.entryDay).toBe("2026-01-06");
+    expect(s.open?.entryThreshold).toBeCloseTo(99.75);
+  });
+
+  test("previous tick price is tracked through warm-up", () => {
+    // 18 completed closes: bucket 1 cannot trade, but its last tick
+    // (99) is the crossing reference for bucket 2, whose 19 completed
+    // closes (18 seeded + 99) give fixed MIN = mean4 = 99.75.
+    const s = createStrategyState([...Array(9).fill(120), ...Array(9).fill(100)] as number[]);
+    expect(applyStrategyTick(s, tick(99, "2026-01-05", 1000), 2)).toBe(false);
+    expect(applyStrategyTick(s, tick(101, "2026-01-06", 2000), 2)).toBe(true);
+    expect(s.open?.entryThreshold).toBeCloseTo(99.75);
   });
 
   test("bar-close simulation: cross judged close-to-close", () => {
@@ -186,12 +220,12 @@ describe("策略一 regression (enter > MAX, exit < MIN)", () => {
   test("in-band price does not enter; breakout enters, breakdown exits", () => {
     const s = createStrategyState(BAND_PREV);
     expect(applyStrategyTick(s, tick(101), 1)).toBe(false); // below MAX
-    expect(applyStrategyTick(s, tick(111), 1)).toBe(true); // > MAX 110.55
-    expect(s.open?.entryThreshold).toBeCloseTo(110.55);
+    expect(applyStrategyTick(s, tick(111), 1)).toBe(true); // > MAX ≈110.526
+    expect(s.open?.entryThreshold).toBeCloseTo(2100 / 19);
     expect(applyStrategyTick(s, tick(101), 1)).toBe(false); // above MIN
-    expect(applyStrategyTick(s, tick(99), 1)).toBe(true); // < MIN 99.8
+    expect(applyStrategyTick(s, tick(99), 1)).toBe(true); // < MIN 100
     expect(s.trades[0]?.exitPrice).toBe(99);
-    expect(s.trades[0]?.exitThreshold).toBeCloseTo(99.8);
+    expect(s.trades[0]?.exitThreshold).toBeCloseTo(100);
   });
 });
 
@@ -206,13 +240,13 @@ describe("ER遮罩 with 策略二", () => {
     expect(applyErMaskedStrategyTick(s, tick(101))).toBe(true); // upward cross
     expect(s.base.open?.side).toBe("long");
     expect(s.base.open?.entryEr).toBeCloseTo(0.35);
-    expect(s.base.open?.entryThreshold).toBeCloseTo(100.1); // MIN MA
+    expect(s.base.open?.entryThreshold).toBeCloseTo(100); // fixed MIN
     // Below MAX without a cross: holds.
     expect(applyErMaskedStrategyTick(s, tick(101))).toBe(false);
     expect(s.base.open).not.toBeNull();
     expect(applyErMaskedStrategyTick(s, tick(112))).toBe(false); // above MAX
     expect(applyErMaskedStrategyTick(s, tick(110))).toBe(true); // cross down
-    expect(s.base.trades[0]?.exitThreshold).toBeCloseTo(110.5); // MAX MA
+    expect(s.base.trades[0]?.exitThreshold).toBeCloseTo(2100 / 19); // fixed MAX
     expect(s.base.trades[0]?.exitReason).toBe("signal");
   });
 
@@ -264,7 +298,7 @@ describe("ER遮罩 with 策略二", () => {
     applyErMaskedStrategyTick(s, tick(99, "2026-01-05", 1000));
     expect(applyErMaskedStrategyTick(s, tick(101, "2026-01-05", 1000))).toBe(false);
     // New day, gate open, but price already above MIN with no fresh
-    // cross inside the day: the previous tick was above its MIN, so
+    // cross inside the day: the previous tick was above MIN, so
     // still no entry until a dip below MIN and cross back.
     expect(applyErMaskedStrategyTick(s, tick(102, "2026-01-06", 2000))).toBe(false);
     expect(applyErMaskedStrategyTick(s, tick(99, "2026-01-06", 2000))).toBe(false);
@@ -277,9 +311,9 @@ describe("ER遮罩 with 策略一", () => {
   test("gate open: tick > MAX buys, tick < MIN closes; gate closed blocks the level entry", () => {
     const open = createErMaskedStrategyState(BAND_PREV, erGate(0.25), 1);
     expect(applyErMaskedStrategyTick(open, tick(101))).toBe(false); // below MAX
-    expect(applyErMaskedStrategyTick(open, tick(111))).toBe(true); // > MAX 110.55
+    expect(applyErMaskedStrategyTick(open, tick(111))).toBe(true); // > MAX ≈110.526
     expect(open.base.open?.entryEr).toBeCloseTo(0.25);
-    expect(applyErMaskedStrategyTick(open, tick(99))).toBe(true); // < MIN 99.8
+    expect(applyErMaskedStrategyTick(open, tick(99))).toBe(true); // < MIN 100
     expect(open.base.trades[0]?.exitPrice).toBe(99);
 
     const closed = createErMaskedStrategyState(BAND_PREV, erGate(0.2), 1);
@@ -513,5 +547,148 @@ describe("組合遮罩 (ER+CHOP+重疊) with 策略二", () => {
     expect(gateIsOpen({ er: 0.2, chop: 10, overlap: 0.1 }, "er")).toBe(false);
     expect(gateIsOpen(null, "er")).toBe(false);
     expect(gateIsOpen(null, "combo")).toBe(false);
+  });
+});
+
+describe("ER+CHOP 遮罩 with 策略一 (comparison-panel row)", () => {
+  const gate =
+    (g: GateValues | null) =>
+    (_day: string): GateValues | null =>
+      g;
+
+  test("ER>0.2 and CHOP<50: state entry above MAX, overlap ignored and unrecorded", () => {
+    const s = createErMaskedStrategyState(
+      BAND_PREV,
+      gate({ er: 0.35, chop: 42.5, overlap: 0.95 }),
+      1,
+      "er-chop",
+    );
+    expect(applyErMaskedStrategyTick(s, tick(111))).toBe(true); // > MAX
+    expect(s.base.open?.entryEr).toBeCloseTo(0.35);
+    expect(s.base.open?.entryChop).toBeCloseTo(42.5);
+    expect(s.base.open?.entryOverlap).toBeNull();
+    expect(applyErMaskedStrategyTick(s, tick(99))).toBe(true); // < MIN exits
+    expect(s.base.open).toBeNull();
+  });
+
+  test("CHOP>=50, CHOP unknown, or ER<=0.2 blocks the state entry", () => {
+    const blocked: (GateValues | null)[] = [
+      { er: 0.35, chop: 50, overlap: 0.4 },
+      { er: 0.35, chop: 58.2, overlap: 0.4 },
+      { er: 0.35, chop: null, overlap: 0.4 },
+      { er: 0.2, chop: 42.5, overlap: 0.4 },
+      null,
+    ];
+    for (const g of blocked) {
+      const s = createErMaskedStrategyState(BAND_PREV, gate(g), 1, "er-chop");
+      expect(applyErMaskedStrategyTick(s, tick(111))).toBe(false);
+      expect(s.base.trades).toHaveLength(0);
+    }
+    expect(gateIsOpen({ er: 0.21, chop: 49.9, overlap: null }, "er-chop")).toBe(true);
+    expect(gateIsOpen({ er: 0.21, chop: 50, overlap: 0.1 }, "er-chop")).toBe(false);
+  });
+});
+
+describe("策略一+ER+停損300 (default exit mode)", () => {
+  // Flat 19 closes at 10,000: MAX = MIN = 10,000. Entry 10,400 puts
+  // the stop at 10,100, above MIN, so the stop is reached first.
+  const FLAT10K = Array(19).fill(10000) as number[];
+
+  test("tick <= entry-300 stop-exits above MIN; state trigger re-enters on a later tick", () => {
+    const s = createErMaskedStrategyState(FLAT10K, erGate(0.3), 1, "er", STOP_LOSS_POINTS);
+    expect(applyErMaskedStrategyTick(s, tick(10400))).toBe(true); // > MAX entry
+    expect(s.base.open?.entryPrice).toBe(10400);
+    // 10,101 is above the stop (10,100): still holding.
+    expect(applyErMaskedStrategyTick(s, tick(10101))).toBe(false);
+    expect(s.base.open).not.toBeNull();
+    // Exactly entry-300 triggers (<=), even though price > MIN.
+    expect(applyErMaskedStrategyTick(s, tick(10100))).toBe(true);
+    expect(s.base.open).toBeNull();
+    expect(s.base.trades[0]?.exitPrice).toBe(10100);
+    expect(s.base.trades[0]?.exitReason).toBe("stopLoss");
+    expect(s.base.trades[0]?.exitThreshold).toBe(10100); // stop price
+    // The exit tick itself never re-enters; a later tick > MAX with
+    // the ER gate open re-enters by the state trigger.
+    expect(applyErMaskedStrategyTick(s, tick(10400))).toBe(true);
+    expect(s.base.open?.entryPrice).toBe(10400);
+    expect(s.base.trades).toHaveLength(2);
+  });
+
+  test("stop exit while price still > MAX does not re-enter on the exit tick", () => {
+    // Entry far above MAX: stop (entry-300) is still above MAX, so
+    // the exit tick is also > MAX — it must not close and re-enter.
+    const s = createErMaskedStrategyState(FLAT10K, erGate(0.3), 1, "er", STOP_LOSS_POINTS);
+    applyErMaskedStrategyTick(s, tick(11000));
+    expect(applyErMaskedStrategyTick(s, tick(10700))).toBe(true); // = entry-300, > MAX
+    expect(s.base.open).toBeNull();
+    expect(s.base.trades).toHaveLength(1);
+    expect(applyErMaskedStrategyTick(s, tick(10700))).toBe(true); // next tick > MAX re-enters
+    expect(s.base.open?.entryPrice).toBe(10700);
+  });
+
+  test("MIN reached first exits as signal, including a gap through both levels", () => {
+    // Entry just above MAX: stop 9,750 is below MIN 10,000, so
+    // tick < MIN is reached first as price falls.
+    const s = createErMaskedStrategyState(FLAT10K, erGate(0.3), 1, "er", STOP_LOSS_POINTS);
+    applyErMaskedStrategyTick(s, tick(10050));
+    expect(applyErMaskedStrategyTick(s, tick(9999))).toBe(true);
+    expect(s.base.trades[0]?.exitReason).toBe("signal");
+    expect(s.base.trades[0]?.exitThreshold).toBeCloseTo(10000);
+    // One tick gapping through both MIN and the stop: MIN (the
+    // higher level) was reached first.
+    const gap = createErMaskedStrategyState(FLAT10K, erGate(0.3), 1, "er", STOP_LOSS_POINTS);
+    applyErMaskedStrategyTick(gap, tick(10050));
+    expect(applyErMaskedStrategyTick(gap, tick(9700))).toBe(true);
+    expect(gap.base.trades[0]?.exitPrice).toBe(9700);
+    expect(gap.base.trades[0]?.exitReason).toBe("signal");
+    // Gap through both when the stop is the higher level: stopLoss.
+    const gapStop = createErMaskedStrategyState(FLAT10K, erGate(0.3), 1, "er", STOP_LOSS_POINTS);
+    applyErMaskedStrategyTick(gapStop, tick(10400));
+    expect(applyErMaskedStrategyTick(gapStop, tick(9900))).toBe(true);
+    expect(gapStop.base.trades[0]?.exitReason).toBe("stopLoss");
+    expect(gapStop.base.trades[0]?.exitThreshold).toBe(10100);
+  });
+
+  test("original exit mode (no stop) holds through entry-300 until tick < MIN", () => {
+    const s = createErMaskedStrategyState(FLAT10K, erGate(0.3), 1, "er", null);
+    applyErMaskedStrategyTick(s, tick(10400));
+    expect(applyErMaskedStrategyTick(s, tick(10100))).toBe(false);
+    expect(s.base.open).not.toBeNull();
+    expect(applyErMaskedStrategyTick(s, tick(9999))).toBe(true);
+    expect(s.base.trades[0]?.exitReason).toBe("signal");
+  });
+
+  test("ER gate closed after a stop exit blocks re-entry", () => {
+    const ers: Record<string, number> = {
+      "2026-01-05": 0.3,
+      "2026-01-06": 0.1,
+    };
+    const s = createErMaskedStrategyState(FLAT10K, erGateByDay(ers), 1, "er", STOP_LOSS_POINTS);
+    applyErMaskedStrategyTick(s, tick(10400, "2026-01-05", 1000));
+    expect(applyErMaskedStrategyTick(s, tick(10100, "2026-01-05", 1000))).toBe(true);
+    // Next day ER <= 0.2: tick > MAX does not re-enter.
+    expect(applyErMaskedStrategyTick(s, tick(10400, "2026-01-06", 2000))).toBe(false);
+    expect(s.base.trades).toHaveLength(1);
+  });
+
+  test("bar-close simulation: same stop close-to-close (live intraday)", () => {
+    const mkBars = (closes: number[]): Bar[] =>
+      closes.map((c, i) => ({
+        s: 1000 + i,
+        day: `2026-01-${String(5 + i).padStart(2, "0")}`,
+        ts: (1000 + i) * 86400000,
+        contract: "202601",
+        o: c,
+        h: c,
+        l: c,
+        c,
+        v: 1,
+      }));
+    const bars = mkBars([...FLAT10K, 10400, 10100, 10400]);
+    const trades = simulateBarsErMasked(bars, erGate(0.3), 1, "er", STOP_LOSS_POINTS);
+    expect(trades).toHaveLength(2);
+    expect(trades[0]?.exitReason).toBe("stopLoss");
+    expect(trades[1]?.entryPrice).toBe(10400);
+    expect(trades[1]?.exitPrice).toBeNull();
   });
 });

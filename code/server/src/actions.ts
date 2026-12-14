@@ -17,11 +17,17 @@
 //
 // Live daily mode strategy trades are also tick-judged （站上/跌破以 TICK
 // 判定，not bar closes): precomputeStrategyTicks walks every imported
-// trading day's ticks in order, running all five strategy combinations
-// (variant 1/2 x ER mask off/on, plus 策略二 with the ER+CHOP+overlap
-// combo mask; daily MA; both masks are long-only with entries gated
-// on the previous trading day's confirmed daily indicators) with the
-// exact simulator
+// trading day's ticks in order, running all six strategy combinations
+// (variant 1/2 x ER mask off/on, 策略二 with the ER+CHOP+overlap
+// combo mask, and 策略一+ER+停損300 — holding tick <= entry - 300
+// exits, whichever of the stop and tick < MIN comes first, then the
+// state trigger may re-enter; fixed daily thresholds MAX/MIN = max/min of the means
+// of the last 4/9/19 completed daily closes — a completed close is
+// that day's last near-month tick price — known before the trading
+// day starts, so a crossing compares the previous tick and this tick
+// against the same fixed threshold; both masks are long-only with
+// entries gated on the previous trading day's confirmed daily
+// indicators) with the exact simulator
 // the client uses for backtest replay, and stores the trades plus a
 // resumable checkpoint. It is chunked like the import (time budget per
 // call, parallel download prefetch, sequential simulation) and driven
@@ -31,9 +37,20 @@
 // the page never drives it; the client only polls progress. Live
 // intraday timeframes keep the bar-close simulation and are labeled
 // 收盤模擬 in the UI.
+//
+// The same tick pass also feeds the 全期回測對照 panel's 16
+// rows （日K 策略一/二 × 無遮罩/ER/ER+CHOP/組合 plus 策略一+ER+停損300
+// read from that live combination's trades, 60K/5K
+// 策略一/二 × 無遮罩/ER) through the identical simulator in original
+// file row order — intraday buckets use that timeframe's previous
+// completed bars' closes for the fixed MAX/MIN thresholds, and every
+// mask gate reads the previous trading day's daily indicators —
+// accumulating closed-trade statistics (net of 2 pts/side) in the
+// checkpoint JSON, so the panel never shows offline-sorted numbers
+// and new trading days append to all 16 rows alike.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, count, desc, eq, gt, gte, inArray, lte, max, min, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, lte, max, min, or, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import type { Bar } from "./indicators";
@@ -43,8 +60,10 @@ import {
   createErMaskedStrategyState,
   createStrategyState,
   makePrevDayGateLookup,
+  STOP_LOSS_POINTS,
   type ErMaskedStrategyState,
   type GateValues,
+  type MaskMode,
   type StrategyState,
   type StrategyVariant,
   type Trade,
@@ -242,7 +261,7 @@ const strategyTradeSchema = z.object({
   exitPrice: z.number().nullable(),
   exitBucketS: z.number().nullable(),
   exitThreshold: z.number().nullable(),
-  exitReason: z.enum(["signal"]).nullable(),
+  exitReason: z.enum(["signal", "stopLoss"]).nullable(),
 });
 
 const strategyProgressSchema = z.object({
@@ -283,19 +302,23 @@ function toStrategyTrade(
   };
 }
 
-/** Mask selection for getStrategyTickTrades; stored as masked 0/1/2. */
-type MaskSelection = "none" | "er" | "combo";
+/**
+ * Mask selection for getStrategyTickTrades; stored as masked
+ * 0/1/2/3. "er-stop300" is 策略一+ER with the 停損300 exit (holding
+ * tick <= entry - 300, whichever of the stop and tick < MIN first).
+ */
+type MaskSelection = "none" | "er" | "combo" | "er-stop300";
 
 function maskCode(mask: MaskSelection): number {
-  return mask === "combo" ? 2 : mask === "er" ? 1 : 0;
+  return mask === "combo" ? 2 : mask === "er" ? 1 : mask === "er-stop300" ? 3 : 0;
 }
 
 /**
  * Precompute progress for one mask selection. The four original
  * combinations (none/er) share the checkpoint's lastDay; the combo
- * combination catches up over history on its own lastDay (inside the
- * checkpoint JSON) until it reaches the same day, so its progress is
- * reported separately while it is behind.
+ * and 停損300 combinations catch up over history on their own
+ * lastDay (inside the checkpoint JSON) until they reach the same
+ * day, so their progress is reported separately while behind.
  */
 async function readStrategyProgress(
   db: Db,
@@ -315,24 +338,21 @@ async function readStrategyProgress(
     .where(eq(schema.strategyTickCheckpoint.id, 1))
     .limit(1);
   const lastDay = days[days.length - 1]?.date ?? null;
-  // A checkpoint from an older strategy definition (pre-ER-mask,
-  // version < 2) is stale: its trades must never be served under the
-  // ER label, and the precompute restarts from scratch on its next
-  // run. Report zero progress until then. Version 2 (ER mask) is
-  // current for the none/er combinations; the combo combination only
-  // counts from version 4 (offline gate definitions), so a v2/v3
-  // checkpoint reports zero combo progress — and serves no combo
-  // trades — until the precompute reruns it.
+  // A checkpoint from an older strategy definition (version < 5,
+  // before the fixed-threshold tick caliber) is stale: its trades
+  // must never be served, and the precompute restarts all six
+  // combinations from scratch on its next run. Report zero progress
+  // until then.
   let computedThroughDay: string | null = null;
   if (checkpoint !== undefined) {
     const version = checkpointVersion(checkpoint.stateJson);
-    if (version >= 2) {
+    if (version >= 5) {
       computedThroughDay =
         mask === "combo"
-          ? version >= 4
-            ? checkpointComboLastDay(checkpoint.stateJson)
-            : null
-          : checkpoint.lastDay;
+          ? checkpointComboLastDay(checkpoint.stateJson)
+          : mask === "er-stop300"
+            ? checkpointStopLastDay(checkpoint.stateJson)
+            : checkpoint.lastDay;
     }
   }
   const computedDays =
@@ -362,6 +382,229 @@ async function readStrategyProgress(
   };
 }
 
+// ---------------------------------------------------------------------------
+// 全期回測對照 panel combinations: all 16 rows run through the same
+// tick simulator / original file row order / smallest-expiry near
+// month as the live daily precompute. Daily rows cover 策略一/二 x
+// 無遮罩/ER/ER+CHOP/ER+CHOP+重疊（組合）; 60K/5K rows cover 策略一/二
+// x 無遮罩/ER with fixed thresholds from that timeframe's previous
+// completed bars (mean of last 4/9/19 closes, close = bucket's last
+// tick price) and the ER gate still reading the previous trading
+// day's daily ER20. Statistics are closed trades only, realized P&L
+// net of 2 pts/side costs, realized max drawdown of the net curve;
+// an open trade at the end is reported separately, never counted.
+// ---------------------------------------------------------------------------
+
+type PanelTf = "1d" | "60m" | "5m";
+/** "er-stop300" = 策略一+ER+停損300 (stats read from its live trades). */
+type PanelMask = "none" | MaskMode | "er-stop300";
+
+interface PanelComboDef {
+  key: string;
+  tf: PanelTf;
+  variant: StrategyVariant;
+  mask: PanelMask;
+}
+
+function panelCombo(tf: PanelTf, variant: StrategyVariant, mask: PanelMask): PanelComboDef {
+  return { key: `${tf}-${variant}-${mask}`, tf, variant, mask };
+}
+
+const PANEL_COMBOS: PanelComboDef[] = [
+  panelCombo("1d", 1, "none"),
+  panelCombo("1d", 1, "er"),
+  panelCombo("1d", 1, "er-stop300"),
+  panelCombo("1d", 1, "er-chop"),
+  panelCombo("1d", 1, "combo"),
+  panelCombo("1d", 2, "none"),
+  panelCombo("1d", 2, "er"),
+  panelCombo("1d", 2, "combo"),
+  panelCombo("60m", 1, "none"),
+  panelCombo("60m", 1, "er"),
+  panelCombo("60m", 2, "none"),
+  panelCombo("60m", 2, "er"),
+  panelCombo("5m", 1, "none"),
+  panelCombo("5m", 1, "er"),
+  panelCombo("5m", 2, "none"),
+  panelCombo("5m", 2, "er"),
+];
+
+interface PanelComboStats {
+  closed: number;
+  wins: number;
+  grossPnl: number;
+  /** Cumulative realized P&L net of 2 pts/side (4 pts per closed trade). */
+  cumNet: number;
+  peakNet: number;
+  /** Max peak-to-trough drawdown of the net realized curve. */
+  maxDrawdown: number;
+}
+
+function emptyPanelStats(): PanelComboStats {
+  return { closed: 0, wins: 0, grossPnl: 0, cumNet: 0, peakNet: 0, maxDrawdown: 0 };
+}
+
+const panelRowSchema = z.object({
+  key: z.string(),
+  tf: z.enum(["1d", "60m", "5m"]),
+  variant: z.union([z.literal(1), z.literal(2)]),
+  mask: z.enum(["none", "er", "er-chop", "combo", "er-stop300"]),
+  closed: z.number(),
+  wins: z.number(),
+  winRate: z.number().nullable(),
+  grossPnl: z.number(),
+  netPnl: z.number(),
+  maxDrawdown: z.number(),
+  openEntryPrice: z.number().nullable(),
+  openEntryDay: z.string().nullable(),
+});
+
+const panelProgressSchema = z.object({
+  computedThroughDay: z.string().nullable(),
+  computedDays: z.number(),
+  totalDays: z.number(),
+  firstDay: z.string().nullable(),
+  lastDay: z.string().nullable(),
+  done: z.boolean(),
+});
+type PanelProgress = z.infer<typeof panelProgressSchema>;
+
+const panelStatsSchema = z.object({
+  rows: z.array(panelRowSchema),
+  progress: panelProgressSchema,
+});
+type PanelStats = z.infer<typeof panelStatsSchema>;
+
+/**
+ * Panel statistics + progress from the precompute checkpoint JSON.
+ * Rows are empty until the panel pass has written its first day; a
+ * stale (pre-v5) checkpoint never serves panel rows either. The
+ * 策略一+ER+停損300 row is not a separate panel simulator: its
+ * statistics are computed from the live combination's stored trades
+ * (masked=3, the exact trades the marker/list/equity views show),
+ * and panel progress is the earlier of the panel pass and the
+ * 停損300 catch-up, so the row is never presented as full-history
+ * while it is still catching up.
+ */
+async function readPanelStats(db: Db): Promise<PanelStats> {
+  const days = await db
+    .select({ date: schema.catalog.date })
+    .from(schema.catalog)
+    .where(eq(schema.catalog.status, "imported"))
+    .orderBy(asc(schema.catalog.date));
+  const [checkpoint] = await db
+    .select({ stateJson: schema.strategyTickCheckpoint.stateJson })
+    .from(schema.strategyTickCheckpoint)
+    .where(eq(schema.strategyTickCheckpoint.id, 1))
+    .limit(1);
+  const lastDay = days[days.length - 1]?.date ?? null;
+  let panel: SerializedPanel | null = null;
+  let stopLastDay: string | null = null;
+  if (checkpoint !== undefined && checkpointVersion(checkpoint.stateJson) >= 5) {
+    try {
+      const parsed = JSON.parse(checkpoint.stateJson) as SerializedCheckpoint;
+      panel = parsed.panel ?? null;
+      stopLastDay = parsed.stopLastDay ?? null;
+    } catch {
+      panel = null;
+      stopLastDay = null;
+    }
+  }
+  const panelLastDay = panel?.lastDay ?? null;
+  const computedThroughDay =
+    panelLastDay === null || stopLastDay === null
+      ? null
+      : panelLastDay < stopLastDay
+        ? panelLastDay
+        : stopLastDay;
+  const progress: PanelProgress = {
+    computedThroughDay,
+    computedDays:
+      computedThroughDay === null
+        ? 0
+        : days.findIndex((d) => d.date === computedThroughDay) + 1,
+    totalDays: days.length,
+    firstDay: days[0]?.date ?? null,
+    lastDay,
+    done: lastDay !== null && computedThroughDay === lastDay,
+  };
+  if (panel === null) return { rows: [], progress };
+  // 停損300 row statistics from the live combination's stored trades
+  // (closed only, net of 2 pts/side, realized drawdown of the net
+  // curve — the same caliber as every other panel row).
+  const stopStats = emptyPanelStats();
+  let stopOpen: { entryPrice: number; entryDay: string } | null = null;
+  if (stopLastDay !== null) {
+    const stopTrades = await db
+      .select()
+      .from(schema.strategyTickTrades)
+      .where(
+        and(
+          eq(schema.strategyTickTrades.variant, 1),
+          eq(schema.strategyTickTrades.masked, 3),
+        ),
+      )
+      .orderBy(asc(schema.strategyTickTrades.tradeNo));
+    for (const t of stopTrades) {
+      if (t.exitPrice === null) {
+        stopOpen = { entryPrice: t.entryPrice, entryDay: t.entryDay };
+        continue;
+      }
+      const gross = t.exitPrice - t.entryPrice; // long only
+      stopStats.closed++;
+      if (gross > 0) stopStats.wins++;
+      stopStats.grossPnl += gross;
+      stopStats.cumNet += gross - 4; // 2 pts/side round-trip cost
+      if (stopStats.cumNet > stopStats.peakNet) stopStats.peakNet = stopStats.cumNet;
+      if (stopStats.peakNet - stopStats.cumNet > stopStats.maxDrawdown) {
+        stopStats.maxDrawdown = stopStats.peakNet - stopStats.cumNet;
+      }
+    }
+  }
+  const rows = PANEL_COMBOS.map((def) => {
+    if (def.mask === "er-stop300") {
+      return {
+        key: def.key,
+        tf: def.tf,
+        variant: def.variant,
+        mask: def.mask,
+        closed: stopStats.closed,
+        wins: stopStats.wins,
+        winRate:
+          stopStats.closed > 0 ? (stopStats.wins / stopStats.closed) * 100 : null,
+        grossPnl: stopStats.grossPnl,
+        netPnl: stopStats.cumNet,
+        maxDrawdown: stopStats.maxDrawdown,
+        openEntryPrice: stopOpen?.entryPrice ?? null,
+        openEntryDay: stopOpen?.entryDay ?? null,
+      };
+    }
+    const stats = panel.stats[def.key] ?? emptyPanelStats();
+    const sim = panel.sims[def.key];
+    const open =
+      sim === undefined
+        ? null
+        : "base" in sim
+          ? sim.base.open
+          : sim.open;
+    return {
+      key: def.key,
+      tf: def.tf,
+      variant: def.variant,
+      mask: def.mask,
+      closed: stats.closed,
+      wins: stats.wins,
+      winRate: stats.closed > 0 ? (stats.wins / stats.closed) * 100 : null,
+      grossPnl: stats.grossPnl,
+      netPnl: stats.cumNet,
+      maxDrawdown: stats.maxDrawdown,
+      openEntryPrice: open?.entryPrice ?? null,
+      openEntryDay: open?.entryDay ?? null,
+    };
+  });
+  return { rows, progress };
+}
+
 export const Actions = {
   getStatus: defineAction({
     description:
@@ -387,6 +630,10 @@ export const Actions = {
       imported: z.number(),
       fake: z.number(),
       failed: z.number(),
+      // Dates that failed this run, so the client can tell a new
+      // trading day's failure from a known permanently-damaged old
+      // file (e.g. 2026-11-23) being retried again.
+      failedDates: z.array(z.string()),
       status: statusSchema,
     }),
     async handler(ctx, args) {
@@ -626,10 +873,10 @@ export const Actions = {
 
   getStrategyTickTrades: defineAction({
     description:
-      "回傳一般模式日K用的逐tick預算策略交易（策略一/二 × mask=none 無遮罩 / er 單ER遮罩 / combo ER+CHOP+重疊組合遮罩（僅策略二）五種組合之一；遮罩只做多，進場需前一交易日日K ER20>0.2，組合遮罩另需 CHOP14<50 且重疊率<0.6（門檻皆用進場日之前已完成日K的離線定義：ER20=|close[-1]-close[-21]|/近20日|收盤差|和、CHOP14=100*log10(近14日TR和/(14日最高-最低))/log10(14)且TR用前收盤、重疊率=最近5根已完成日K各自與前一根重疊長度/自身高低幅的平均，與圖上指標顯示口徑不同），站上/跌破以每一筆TICK判定）與該組合的預算進度（已算至哪個交易日/共多少交易日）。",
+      "回傳一般模式日K用的逐tick預算策略交易（策略一/二 × mask=none 無遮罩 / er 單ER遮罩 / combo ER+CHOP+重疊組合遮罩（僅策略二）/ er-stop300 策略一＋ER＋停損300（僅策略一，預設出場模式）六種組合之一；遮罩只做多，進場需前一交易日日K ER20>0.2，組合遮罩另需 CHOP14<50 且重疊率<0.6（門檻皆用進場日之前已完成日K的離線定義：ER20=|close[-1]-close[-21]|/近20日|收盤差|和、CHOP14=100*log10(近14日TR和/(14日最高-最低))/log10(14)且TR用前收盤、重疊率=最近5根已完成日K各自與前一根重疊長度/自身高低幅的平均，與圖上指標顯示口徑不同），站上/跌破以每一筆TICK判定；MAX/MIN門檻為進場日之前已完成日K收盤（收盤=當日近月最後一筆tick價）前4/9/19日均值的最大/最小，開盤前即固定，策略一狀態觸發（tick>MAX買、tick<MIN賣；er-stop300 持倉 tick<=進場價-300 即停損出場、與 tick<MIN 先到先出，出場後 tick>MAX 且 ER 成立可再進場，exitReason=stopLoss 時 exitThreshold=進場價-300）、策略二穿越觸發（前一tick與當tick跟同一固定門檻比））與該組合的預算進度（已算至哪個交易日/共多少交易日）。",
     request: z.object({
       variant: z.union([z.literal(1), z.literal(2)]),
-      mask: z.enum(["none", "er", "combo"]),
+      mask: z.enum(["none", "er", "combo", "er-stop300"]),
     }),
     response: z.object({
       trades: z.array(strategyTradeSchema),
@@ -639,13 +886,15 @@ export const Actions = {
       if (args.mask === "combo" && args.variant !== 2) {
         throw new Error("組合遮罩（ER+CHOP+重疊）僅適用策略二");
       }
+      if (args.mask === "er-stop300" && args.variant !== 1) {
+        throw new Error("停損300僅適用策略一＋ER遮罩");
+      }
       const db = ctx.db<typeof schema>();
       const progress = await readStrategyProgress(db, args.mask);
       if (progress.computedThroughDay === null) {
-        // No current-version checkpoint for this combination yet
-        // (never run, a stale pre-ER-mask checkpoint awaiting its
-        // rerun, or the combo combination not started): serve no
-        // trades rather than old-definition rows.
+        // No current-version checkpoint yet (never run, or a stale
+        // pre-fixed-threshold checkpoint awaiting its full rerun):
+        // serve no trades rather than old-definition rows.
         return { trades: [], progress };
       }
       const rows = await db
@@ -662,9 +911,19 @@ export const Actions = {
     },
   }),
 
+  getStrategyPanelStats: defineAction({
+    description:
+      "回傳全期回測對照面板16列的真實逐tick統計（日K策略一/二×無遮罩/ER/ER+CHOP/ER+CHOP+重疊，另加日K策略一＋ER＋停損300列（持倉 tick<=進場價-300 停損、與 tick<MIN 先到先出，統計由該組合逐tick交易算出），60K/5K策略一/二×無遮罩/ER；全部用介面原始檔案列順序、近月最小到期、固定門檻（該週期前已完成K收盤前4/9/19均值的最大/最小，收盤=該K最後一筆tick價）、策略一狀態觸發、策略二穿越觸發、遮罩門檻用前一交易日日K ER20/CHOP14/重疊率逐tick判定；筆數/勝率/損益/回撤皆為已平倉已實現、損益扣成本每邊2點，未平倉另列進場價與進場日）與面板預算進度（已算至哪個交易日/共多少交易日，done=false 時數字為部分期間）。",
+    request: z.object({}),
+    response: panelStatsSchema,
+    async handler(ctx): Promise<PanelStats> {
+      return readPanelStats(ctx.db<typeof schema>());
+    },
+  }),
+
   precomputeStrategyTicks: defineAction({
     description:
-      "分批預算一般模式日K的逐tick策略交易：依交易日順序下載tick，同時模擬五種組合（策略一/二×ER遮罩開/關，及策略二 ER+CHOP+重疊組合遮罩；遮罩只做多、進場需前一交易日日K ER20>0.2，組合另需CHOP14<50且重疊率<0.6（離線定義：重疊率為最近5根已完成日K各自與前一根重疊長度/自身高低幅平均）、出場照原規則）並存入資料庫，可中斷續跑（budgetMs/maxDays），新交易日自動接續，組合組落後時只補跑組合組不重跑其他組；舊版（分型遮罩）預算會自動清除重跑，reset=true 亦會清除重算。回傳進度為原四組的進度，組合組進度用 getStrategyTickTrades mask=combo 查詢。",
+      "分批預算一般模式日K的逐tick策略交易：依交易日順序下載tick，同時模擬六種組合（策略一/二×ER遮罩開/關、策略二 ER+CHOP+重疊組合遮罩，及策略一＋ER＋停損300（持倉 tick<=進場價-300 停損出場、與 tick<MIN 先到先出，出場後狀態觸發可再進場；舊 checkpoint 無此組合時只補算它、其餘組合不重跑）；MAX/MIN門檻用進場日之前已完成日K收盤（收盤=當日近月最後一筆tick價）前4/9/19日均值的最大/最小，開盤前固定，策略一狀態觸發、策略二穿越觸發且前一tick與當tick跟同一固定門檻比；遮罩只做多、進場需前一交易日日K ER20>0.2，組合另需CHOP14<50且重疊率<0.6（離線定義：重疊率為最近5根已完成日K各自與前一根重疊長度/自身高低幅平均）、出場照原規則）並存入資料庫；同一tick串流另跑全期回測對照面板16列（日K策略一/二×無遮罩/ER/ER+CHOP/組合＋策略一＋ER＋停損300，60K/5K策略一/二×無遮罩/ER，原始檔案列順序、近月最小到期、該週期固定門檻、ER前日）累積已平倉統計（扣成本每邊2點）。可中斷續跑（budgetMs/maxDays），新交易日自動接續；舊版預算（形成中MA門檻）會自動清除全重跑（重跑前先重試匯入失敗日期，救援CRC損壞但可解壓的交易日），reset=true 亦會清除重算。回傳進度含原組合與面板16列各自進度。",
     request: z.object({
       budgetMs: z.number().int().min(1000).max(540000).default(50000),
       maxDays: z.number().int().min(1).max(5000).default(400),
@@ -675,12 +934,17 @@ export const Actions = {
       busy: z.boolean(),
       error: z.string().nullable(),
       progress: strategyProgressSchema,
+      panelProgress: panelProgressSchema,
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const result = await runStrategyPrecompute(db, args);
       ctx.invalidateQueries();
-      return { ...result, progress: await readStrategyProgress(db) };
+      return {
+        ...result,
+        progress: await readStrategyProgress(db),
+        panelProgress: (await readPanelStats(db)).progress,
+      };
     },
   }),
 } satisfies ActionsModule;
@@ -698,27 +962,25 @@ interface SerializedBase {
   bucketDay: string;
   bucketClose: number;
   prevPrice: number | null;
-  prevMaxMa: number | null;
-  prevMinMa: number | null;
   nextId: number;
   open: Trade | null;
 }
 
-// Checkpoint format version. Version 4 aligns the combo-mask gate
-// with the offline backtest definitions (overlap = last 5 completed
-// daily bars each vs its predecessor over its OWN range; v3 reused
-// the chart display overlap — 4 pairs over the smaller range — which
-// read higher and produced 48 trades/+2,366 instead of the offline
-// 78/+13,800 net). Upgrading from v3 clears only the combo rows and
-// reruns the combo combination from the first trading day; the four
-// original combinations keep their state untouched. Version 3 added
-// the 策略二 combo-mask simulator with its own comboLastDay. Version
-// 2 = ER mask (long-only, entry gate previous-day daily ER20 > 0.2).
-// Version 1 (no version field) was the daily-fractal pink/green mask;
-// a stale checkpoint makes the precompute clear all combinations and
-// rerun from the first trading day, and getStrategyTickTrades serves
-// nothing meanwhile.
-const CHECKPOINT_VERSION = 4;
+// Checkpoint format version. Version 5 = real-tick fixed-threshold
+// caliber: MAX/MIN thresholds are fixed before the trading day from
+// the last 4/9/19 completed daily closes (close = that day's last
+// near-month tick price), strategy 1 is state-triggered, strategy 2
+// crossing-triggered with the previous tick and this tick compared
+// against the same fixed threshold (including across the day
+// boundary and through warm-up). Earlier versions judged ticks
+// against the forming day's moving MA5/MA10/MA20 (v4 also aligned
+// the combo-mask gate with the offline definitions; v3 added the
+// combo simulator; v2 = ER mask; v1 = daily-fractal mask). A stale
+// checkpoint makes the precompute clear all six combinations and
+// rerun from the first trading day (after retrying failed catalog
+// imports, so a rescued historical day is included), and
+// getStrategyTickTrades serves nothing meanwhile.
+const CHECKPOINT_VERSION = 5;
 
 function checkpointVersion(stateJson: string): number {
   try {
@@ -738,17 +1000,26 @@ function checkpointComboLastDay(stateJson: string): string | null {
   }
 }
 
+function checkpointStopLastDay(stateJson: string): string | null {
+  try {
+    const parsed = JSON.parse(stateJson) as { stopLastDay?: unknown };
+    return typeof parsed.stopLastDay === "string" ? parsed.stopLastDay : null;
+  } catch {
+    return null;
+  }
+}
+
 interface SerializedMasked {
   base: SerializedBase;
   gateDay: string | null;
   gate: GateValues | null;
 }
 
-/** Version 2 masked state, before the gate carried CHOP/overlap. */
-interface SerializedMaskedV2 {
-  base: SerializedBase;
-  erDay: string | null;
-  entryEr: number | null;
+interface SerializedPanel {
+  /** Last trading day fully simulated for the panel combinations. */
+  lastDay: string | null;
+  sims: Record<string, SerializedBase | SerializedMasked>;
+  stats: Record<string, PanelComboStats>;
 }
 
 interface SerializedCheckpoint {
@@ -760,6 +1031,21 @@ interface SerializedCheckpoint {
   masked2: SerializedMasked;
   combo2: SerializedMasked;
   comboLastDay: string | null;
+  /**
+   * 策略一+ER+停損300 simulator + its own lastDay. Absent in
+   * checkpoints written before the stop existed; that combination
+   * then catches up over full history on its own while the other
+   * combinations keep their state and trades untouched.
+   */
+  masked1Stop300?: SerializedMasked;
+  stopLastDay?: string | null;
+  /**
+   * 全期回測對照 panel pass. Absent in checkpoints
+   * written before the panel rerun existed; the panel then starts
+   * from the first trading day while the live combinations keep
+   * their state and trades untouched.
+   */
+  panel?: SerializedPanel;
 }
 
 function serializeBase(s: StrategyState): SerializedBase {
@@ -772,8 +1058,6 @@ function serializeBase(s: StrategyState): SerializedBase {
     bucketDay: s.bucketDay,
     bucketClose: s.bucketClose,
     prevPrice: s.prevPrice,
-    prevMaxMa: s.prevMaxMa,
-    prevMinMa: s.prevMinMa,
     nextId: s.nextId,
     open: s.open,
   };
@@ -796,8 +1080,6 @@ function reviveBase(ser: SerializedBase): StrategyState {
     bucketDay: ser.bucketDay,
     bucketClose: ser.bucketClose,
     prevPrice: ser.prevPrice,
-    prevMaxMa: ser.prevMaxMa,
-    prevMinMa: ser.prevMinMa,
     // Closed trades live in the DB; in memory only the open trade (the
     // one that can still change) is needed, as trades[0] so the
     // simulator's open/last-trade bookkeeping stays consistent.
@@ -812,22 +1094,136 @@ function serializeMasked(s: ErMaskedStrategyState): SerializedMasked {
 }
 
 function reviveMasked(
-  ser: SerializedMasked | SerializedMaskedV2,
+  ser: SerializedMasked,
   gateForDay: (day: string) => GateValues | null,
   variant: StrategyVariant,
-  mode: "er" | "combo",
+  mode: MaskMode,
+  stopLossPoints: number | null = null,
 ): ErMaskedStrategyState {
-  // Version 2 checkpoints cached only the ER value; the gate is
-  // re-resolved on the next trading day anyway, so carrying it as a
-  // partial GateValues is exact for the day it belongs to.
-  const gateDay = "gateDay" in ser ? ser.gateDay : ser.erDay;
-  const gate: GateValues | null =
-    "gate" in ser
-      ? ser.gate
-      : ser.entryEr === null
-        ? null
-        : { er: ser.entryEr, chop: null, overlap: null };
-  return { base: reviveBase(ser.base), gateForDay, variant, mode, gateDay, gate };
+  return {
+    base: reviveBase(ser.base),
+    gateForDay,
+    variant,
+    mode,
+    stopLossPoints,
+    gateDay: ser.gateDay,
+    gate: ser.gate,
+  };
+}
+
+interface PanelRuntime {
+  def: PanelComboDef;
+  plain: StrategyState | null;
+  masked: ErMaskedStrategyState | null;
+  stats: PanelComboStats;
+}
+
+function panelBase(rt: PanelRuntime): StrategyState {
+  // Exactly one of plain/masked is set, by construction below.
+  return rt.plain ?? (rt.masked as ErMaskedStrategyState).base;
+}
+
+/**
+ * Build the panel simulators (every row except 策略一+ER+停損300,
+ * whose statistics come from that live combination's trades),
+ * reviving checkpoint state when it is complete (every simulator
+ * present); an incomplete/absent panel checkpoint starts fresh
+ * from the first trading day.
+ */
+function createPanelRuntimes(
+  saved: SerializedPanel | null,
+  gateForDay: (day: string) => GateValues | null,
+): PanelRuntime[] {
+  const simDefs = PANEL_COMBOS.filter((def) => def.mask !== "er-stop300");
+  const complete =
+    saved !== null &&
+    simDefs.every(
+      (def) => saved.sims[def.key] !== undefined && saved.stats[def.key] !== undefined,
+    );
+  return simDefs.map((def) => {
+    const stats =
+      complete && saved ? { ...(saved.stats[def.key] as PanelComboStats) } : emptyPanelStats();
+    if (def.mask === "none") {
+      const ser = complete && saved ? (saved.sims[def.key] as SerializedBase) : null;
+      return {
+        def,
+        plain: ser ? reviveBase(ser) : createStrategyState(),
+        masked: null,
+        stats,
+      };
+    }
+    const ser = complete && saved ? (saved.sims[def.key] as SerializedMasked) : null;
+    return {
+      def,
+      plain: null,
+      masked: ser
+        ? reviveMasked(ser, gateForDay, def.variant, def.mask as MaskMode)
+        : createErMaskedStrategyState([], gateForDay, def.variant, def.mask as MaskMode),
+      stats,
+    };
+  });
+}
+
+function serializePanel(runtimes: PanelRuntime[], lastDay: string | null): SerializedPanel {
+  const sims: Record<string, SerializedBase | SerializedMasked> = {};
+  const stats: Record<string, PanelComboStats> = {};
+  for (const rt of runtimes) {
+    sims[rt.def.key] = rt.plain
+      ? serializeBase(rt.plain)
+      : serializeMasked(rt.masked as ErMaskedStrategyState);
+    stats[rt.def.key] = rt.stats;
+  }
+  return { lastDay, sims, stats };
+}
+
+/**
+ * Feed one tick to a panel combination and accumulate closed-trade
+ * statistics (net of 2 pts/side). One tick cannot both enter and
+ * exit, so a change with no open trade afterwards is a close.
+ * Closed trades are dropped from the simulator's list once counted:
+ * only the open trade can still change, keeping memory O(1) over
+ * 80k-trade 5K combinations.
+ */
+function applyPanelTick(
+  rt: PanelRuntime,
+  tick: { ts: number; day: string; price: number; bucketS: number },
+): void {
+  const changed = rt.plain
+    ? applyStrategyTick(rt.plain, tick, rt.def.variant)
+    : applyErMaskedStrategyTick(rt.masked as ErMaskedStrategyState, tick);
+  if (!changed) return;
+  const base = panelBase(rt);
+  if (base.open !== null) return; // entry
+  const trade = base.trades[base.trades.length - 1];
+  if (!trade || trade.exitPrice === null) return;
+  const gross = trade.exitPrice - trade.entryPrice; // long only
+  const s = rt.stats;
+  s.closed++;
+  if (gross > 0) s.wins++;
+  s.grossPnl += gross;
+  s.cumNet += gross - 4; // 2 pts/side round-trip cost
+  if (s.cumNet > s.peakNet) s.peakNet = s.cumNet;
+  if (s.peakNet - s.cumNet > s.maxDrawdown) s.maxDrawdown = s.peakNet - s.cumNet;
+  base.trades.length = 0;
+}
+
+/**
+ * Session minute offset of a tick (night 15:00-05:00 = 0-839, day
+ * 08:45-13:45 = 840-1139; closing ticks at 05:00:00 / 13:45 fold
+ * into the prior minute), matching the bar aggregation in parseRpt
+ * and the client's bucketSOf. Parsed ticks are session-only, so the
+ * -1 outside-session case never occurs here.
+ */
+function sessionOffsetFromTs(ts: number): number {
+  const taipeiMs = ts + 8 * 3600_000;
+  const mins = Math.floor(taipeiMs / 60000) % 1440;
+  const secs = Math.floor(ts / 1000) % 60;
+  if (mins >= 900) return mins - 900;
+  if (mins < 300) return 540 + mins;
+  if (mins === 300 && secs === 0) return 839;
+  if (mins >= 525 && mins < 825) return 840 + mins - 525;
+  if (mins === 825) return SESSION_MINUTES - 1;
+  return -1;
 }
 
 // Entry gate for one trading day: the previous trading day's
@@ -848,17 +1244,6 @@ async function runStrategyPrecompute(
   }
   strategyPrecomputeRunning = true;
   try {
-    if (args.reset) {
-      await db.batch([
-        db.delete(schema.strategyTickTrades),
-        db.delete(schema.strategyTickCheckpoint),
-      ]);
-    }
-    const catalogDays = await db
-      .select({ date: schema.catalog.date, fileId: schema.catalog.fileId })
-      .from(schema.catalog)
-      .where(eq(schema.catalog.status, "imported"))
-      .orderBy(asc(schema.catalog.date));
     const [checkpointRow] = await db
       .select()
       .from(schema.strategyTickCheckpoint)
@@ -867,13 +1252,27 @@ async function runStrategyPrecompute(
     let saved = checkpointRow
       ? (JSON.parse(checkpointRow.stateJson) as SerializedCheckpoint)
       : null;
-    if (saved && saved.version < 2) {
-      // Strategy definition changed (fractal mask -> ER mask): the
-      // stored trades/checkpoint belong to the old rules, so clear
-      // all combinations and rerun from the first trading day.
-      // Version 2 checkpoints upgrade in place: the four original
-      // combinations keep their state, only the combo combination
-      // starts from the first trading day.
+    if (args.reset || (saved && saved.version < CHECKPOINT_VERSION)) {
+      // Full rerun (manual reset, or the strategy definition changed
+      // — v5 fixed thresholds): first retry failed catalog imports so
+      // a rescued historical trading day (e.g. 2016-01-28, CRC-damaged
+      // but deflate-recoverable) is part of the rerun instead of being
+      // inserted behind the checkpoint later. A still-unrecoverable
+      // file (truncated before the TX rows) simply stays failed.
+      const failed = await db
+        .select({ date: schema.catalog.date })
+        .from(schema.catalog)
+        .where(eq(schema.catalog.status, "failed"))
+        .orderBy(asc(schema.catalog.date))
+        .limit(60);
+      if (failed.length > 0) {
+        await runImport(db, {
+          budgetMs: 120000,
+          maxFiles: failed.length,
+          refreshCatalog: false,
+          dates: failed.map((r) => r.date),
+        }).catch(() => undefined);
+      }
       await db.batch([
         db.delete(schema.strategyTickTrades),
         db.delete(schema.strategyTickCheckpoint),
@@ -883,30 +1282,60 @@ async function runStrategyPrecompute(
       // Trades without a checkpoint cannot be resumed or trusted
       // (checkpoint and trades are written in the same batch).
       await db.delete(schema.strategyTickTrades);
-    } else if (saved.version < 4) {
-      // Combo gate definition changed (v4 = offline definitions):
-      // the stored combo trades belong to the old display-overlap
-      // caliber, so clear only the combo rows; the combo combination
-      // reruns from the first trading day below while the four
-      // original combinations keep their state.
-      await db
-        .delete(schema.strategyTickTrades)
-        .where(eq(schema.strategyTickTrades.masked, 2));
     }
-    // The four original combinations resume after lastDay; the combo
-    // combination resumes after its own comboLastDay (null before
-    // version 4, so it replays history while the others stay put).
-    // The day loop covers the union: each day runs whichever
-    // simulators still need it.
+    const catalogDays = await db
+      .select({ date: schema.catalog.date, fileId: schema.catalog.fileId })
+      .from(schema.catalog)
+      .where(eq(schema.catalog.status, "imported"))
+      .orderBy(asc(schema.catalog.date));
+    // The original live combinations rerun together from version 5;
+    // the combo and 策略一+ER+停損300 combinations track their own
+    // lastDay so their progress can be reported separately (absent
+    // in older checkpoints: that combination then catches up over
+    // full history while the others stay untouched), and the panel
+    // combinations track panel.lastDay likewise. The day loop covers
+    // the union: each day runs whichever simulators still need it.
     const mainStartIdx = saved?.lastDay
       ? catalogDays.findIndex((d) => d.date === saved.lastDay) + 1
       : 0;
-    const savedComboLastDay =
-      saved && saved.version >= 4 ? saved.comboLastDay : null;
+    const savedComboLastDay = saved?.comboLastDay ?? null;
     const comboStartIdx = savedComboLastDay
       ? catalogDays.findIndex((d) => d.date === savedComboLastDay) + 1
       : 0;
-    const startIdx = Math.min(mainStartIdx, comboStartIdx);
+    // A panel checkpoint whose lastDay is no longer in the catalog
+    // cannot be resumed consistently; rerun the panel from scratch.
+    let savedPanel = saved?.panel ?? null;
+    if (
+      savedPanel?.lastDay &&
+      !catalogDays.some((d) => d.date === savedPanel?.lastDay)
+    ) {
+      savedPanel = null;
+    }
+    const savedPanelLastDay = savedPanel?.lastDay ?? null;
+    const panelStartIdx = savedPanelLastDay
+      ? catalogDays.findIndex((d) => d.date === savedPanelLastDay) + 1
+      : 0;
+    // 停損300 catch-up: only a checkpoint carrying both the simulator
+    // state and a lastDay still in the catalog can resume; anything
+    // else reruns that one combination from the first trading day
+    // (its stored trades are cleared first so no stale rows survive
+    // the restarted trade numbering).
+    const savedStop =
+      saved?.masked1Stop300 &&
+      saved.stopLastDay &&
+      catalogDays.some((d) => d.date === saved.stopLastDay)
+        ? saved.masked1Stop300
+        : null;
+    const savedStopLastDay = savedStop ? (saved?.stopLastDay ?? null) : null;
+    if (saved && !savedStop) {
+      await db
+        .delete(schema.strategyTickTrades)
+        .where(eq(schema.strategyTickTrades.masked, 3));
+    }
+    const stopStartIdx = savedStopLastDay
+      ? catalogDays.findIndex((d) => d.date === savedStopLastDay) + 1
+      : 0;
+    const startIdx = Math.min(mainStartIdx, comboStartIdx, panelStartIdx, stopStartIdx);
     const pending = catalogDays.slice(startIdx, startIdx + args.maxDays);
     if (pending.length === 0) {
       return { processedDays: 0, busy: false, error: null };
@@ -941,10 +1370,13 @@ async function runStrategyPrecompute(
         ? reviveMasked(saved.masked2, gateForDay, 2, "er")
         : createErMaskedStrategyState([], gateForDay, 2, "er"),
     };
-    const combo: ErMaskedStrategyState =
-      saved && saved.version >= 4
-        ? reviveMasked(saved.combo2, gateForDay, 2, "combo")
-        : createErMaskedStrategyState([], gateForDay, 2, "combo");
+    const combo: ErMaskedStrategyState = saved
+      ? reviveMasked(saved.combo2, gateForDay, 2, "combo")
+      : createErMaskedStrategyState([], gateForDay, 2, "combo");
+    const stop300: ErMaskedStrategyState = savedStop
+      ? reviveMasked(savedStop, gateForDay, 1, "er", STOP_LOSS_POINTS)
+      : createErMaskedStrategyState([], gateForDay, 1, "er", STOP_LOSS_POINTS);
+    const panelRuntimes = createPanelRuntimes(savedPanel, gateForDay);
 
     const deadline = Date.now() + args.budgetMs;
     // Parallel download prefetch, sequential simulation: the simulators
@@ -1000,6 +1432,8 @@ async function runStrategyPrecompute(
     let error: string | null = null;
     let lastDay: string | null = saved?.lastDay ?? null;
     let comboLastDay: string | null = savedComboLastDay;
+    let stopLastDay: string | null = savedStopLastDay;
+    let panelLastDay: string | null = savedPanelLastDay;
     try {
       for (let i = 0; i < pending.length; i++) {
         if (processedDays > 0 && Date.now() >= deadline) break;
@@ -1050,12 +1484,14 @@ async function runStrategyPrecompute(
           ) / 86400000,
         );
         const bucketS = epochDay * SESSION_MINUTES;
-        // Which simulators still need this day: while the combo
-        // combination catches up over history, the four original
-        // combinations (already past it) do not rerun.
+        // Which simulators still need this day: while the combo, stop300 or
+        // panel combinations catch up over history, combinations
+        // already past the day do not rerun.
         const absIdx = startIdx + i;
         const runMain = absIdx >= mainStartIdx;
         const runCombo = absIdx >= comboStartIdx;
+        const runStop = absIdx >= stopStartIdx;
+        const runPanel = absIdx >= panelStartIdx;
         // Trades opened/closed today, keyed by combination + trade id;
         // values are live references, persisted at their end-of-day state.
         const changed = new Map<
@@ -1077,12 +1513,9 @@ async function runStrategyPrecompute(
           }
         };
         for (let t = 0; t < day.tickTs.length; t++) {
-          const tick = {
-            ts: day.tickTs[t] ?? 0,
-            day: target.date,
-            price: day.tickP[t] ?? 0,
-            bucketS,
-          };
+          const ts = day.tickTs[t] ?? 0;
+          const price = day.tickP[t] ?? 0;
+          const tick = { ts, day: target.date, price, bucketS };
           if (runMain) {
             if (applyStrategyTick(plain[1], tick, 1)) noteChanged(1, 0, plain[1]);
             if (applyStrategyTick(plain[2], tick, 2)) noteChanged(2, 0, plain[2]);
@@ -1096,9 +1529,37 @@ async function runStrategyPrecompute(
           if (runCombo && applyErMaskedStrategyTick(combo, tick)) {
             noteChanged(2, 2, combo.base);
           }
+          if (runStop && applyErMaskedStrategyTick(stop300, tick)) {
+            noteChanged(1, 3, stop300.base);
+          }
+          if (runPanel) {
+            // Same tick, three bucket keys: daily, 60m and 5m
+            // (session-aligned, matching the stored bar keys).
+            const offset = Math.max(0, sessionOffsetFromTs(ts));
+            const tick60 = {
+              ts,
+              day: target.date,
+              price,
+              bucketS: bucketS + Math.floor(offset / 60) * 60,
+            };
+            const tick5 = {
+              ts,
+              day: target.date,
+              price,
+              bucketS: bucketS + Math.floor(offset / 5) * 5,
+            };
+            for (const rt of panelRuntimes) {
+              applyPanelTick(
+                rt,
+                rt.def.tf === "1d" ? tick : rt.def.tf === "60m" ? tick60 : tick5,
+              );
+            }
+          }
         }
         if (runMain) lastDay = target.date;
         if (runCombo) comboLastDay = target.date;
+        if (runStop) stopLastDay = target.date;
+        if (runPanel) panelLastDay = target.date;
         const checkpoint: SerializedCheckpoint = {
           version: CHECKPOINT_VERSION,
           lastDay,
@@ -1108,6 +1569,9 @@ async function runStrategyPrecompute(
           masked2: serializeMasked(masked[2]),
           combo2: serializeMasked(combo),
           comboLastDay,
+          masked1Stop300: serializeMasked(stop300),
+          stopLastDay,
+          panel: serializePanel(panelRuntimes, panelLastDay),
         };
         const statements: BatchItem<"sqlite">[] = [];
         for (const { variant, masked: mask, trade } of changed.values()) {
@@ -1304,7 +1768,13 @@ interface ImportArgs {
 async function runImport(
   db: Db,
   args: ImportArgs,
-): Promise<{ processed: number; imported: number; fake: number; failed: number }> {
+): Promise<{
+  processed: number;
+  imported: number;
+  fake: number;
+  failed: number;
+  failedDates: string[];
+}> {
   await ensureCatalog(db, args.refreshCatalog);
 
   let targets: { date: string; fileId: string }[];
@@ -1315,12 +1785,33 @@ async function runImport(
       .where(inArray(schema.catalog.date, args.dates))
       .orderBy(desc(schema.catalog.date));
   } else {
-    // Pending first (newest first so recent data lands immediately and the
-    // backfill walks backwards), then failed retries.
+    // Incremental only （使用者規定：TICK 資料只補新增的）: pending dates
+    // (new trading days / unfinished backfill) first, newest first so
+    // recent data lands immediately; failed dates retry automatically
+    // only when newer than the latest imported day (a new day's
+    // transient failure). Already-imported history is never
+    // re-downloaded, and a permanently damaged old file (e.g.
+    // 2026-11-23, truncated before any TX row) is not re-fetched on
+    // every run — it retries only if Drive replaces the file
+    // (ensureCatalog resets it to pending on a changed file id) or a
+    // caller explicitly passes dates.
+    const [latest] = await db
+      .select({ maxDate: max(schema.catalog.date) })
+      .from(schema.catalog)
+      .where(eq(schema.catalog.status, "imported"));
+    const latestImported = latest?.maxDate ?? "";
     targets = await db
       .select({ date: schema.catalog.date, fileId: schema.catalog.fileId })
       .from(schema.catalog)
-      .where(inArray(schema.catalog.status, ["pending", "failed"]))
+      .where(
+        or(
+          eq(schema.catalog.status, "pending"),
+          and(
+            eq(schema.catalog.status, "failed"),
+            gt(schema.catalog.date, latestImported),
+          ),
+        ),
+      )
       .orderBy(
         sql`CASE WHEN ${schema.catalog.status} = 'failed' THEN 1 ELSE 0 END`,
         desc(schema.catalog.date),
@@ -1333,6 +1824,7 @@ async function runImport(
   let imported = 0;
   let fake = 0;
   let failed = 0;
+  const failedDates: string[] = [];
   let cursor = 0;
   // Serialize DB writes; downloads/parsing run concurrently.
   let writeChain: Promise<void> = Promise.resolve();
@@ -1381,6 +1873,7 @@ async function runImport(
           processed--;
         } else {
           failed++;
+          failedDates.push(target.date);
           const message = err instanceof Error ? err.message : String(err);
           await enqueueWrite(async () => {
             await db
@@ -1400,7 +1893,7 @@ async function runImport(
   };
   await Promise.all(Array.from({ length: 24 }, worker));
   await writeChain;
-  return { processed, imported, fake, failed };
+  return { processed, imported, fake, failed, failedDates };
 }
 
 interface ParsedDay {
@@ -1482,11 +1975,52 @@ async function unzipFirstEntry(zip: Uint8Array): Promise<Uint8Array> {
   const comp = zip.subarray(dataStart, dataStart + compSize);
   if (method === 0) return comp.slice();
   if (method !== 8) throw new Error(`zip: unsupported method ${method}`);
-  const ds = new DecompressionStream("deflate-raw");
-  const writer = ds.writable.getWriter();
-  void writer.write(comp.slice());
-  void writer.close();
-  return new Uint8Array(await new Response(ds.readable).arrayBuffer());
+  return inflateRawTolerant(comp);
+}
+
+/**
+ * Raw-deflate inflate that rescues CRC-damaged daily files whose
+ * compressed stream ends before the central directory's stated size
+ * (2016-01-28: the deflate stream is complete and contains every TX
+ * row, followed by ~28KB of trailing junk; DecompressionStream
+ * rejects the whole entry with "Trailing junk..."). On that specific
+ * error, binary-search the exact stream end — a short prefix fails
+ * with "unexpected end of file", a long one with trailing junk, the
+ * exact prefix inflates cleanly — and return the rescued bytes. Any
+ * other error propagates unchanged.
+ */
+async function inflateRawTolerant(comp: Uint8Array): Promise<Uint8Array> {
+  const inflate = async (bytes: Uint8Array): Promise<Uint8Array> => {
+    const ds = new DecompressionStream("deflate-raw");
+    const writer = ds.writable.getWriter();
+    void writer.write(bytes.slice()).catch(() => undefined);
+    void writer.close().catch(() => undefined);
+    return new Uint8Array(await new Response(ds.readable).arrayBuffer());
+  };
+  try {
+    return await inflate(comp);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (!/trailing junk/i.test(message)) throw err;
+  }
+  let lo = 0; // prefix of length lo is too short (or empty)
+  let hi = comp.length; // prefix of length hi has trailing junk
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    try {
+      return await inflate(comp.subarray(0, mid));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/trailing junk/i.test(message)) {
+        hi = mid;
+      } else if (/unexpected end/i.test(message)) {
+        lo = mid;
+      } else {
+        throw err;
+      }
+    }
+  }
+  throw new Error("zip: deflate stream end not found (trailing junk rescue failed)");
 }
 
 // .rpt layout (ASCII fields; Big5 header line is skipped by the TX check):

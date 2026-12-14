@@ -1530,7 +1530,7 @@ interface EquityModel {
   total: number;
 }
 
-function buildEquityModel(
+export function buildEquityModel(
   bars: Bar[],
   trades: EquityTrade[],
   currentPrice: number | null,
@@ -1722,12 +1722,6 @@ export function EquityChart(props: EquityProps) {
         if (v > hi) hi = v;
         if (v < lo) lo = v;
       }
-      const before =
-        iStart > 0
-          ? (model.mtm[iStart - 1] ?? model.baseline)
-          : (model.mtm[iStart] ?? model.baseline);
-      if (before > hi) hi = before;
-      if (before < lo) lo = before;
     }
     if (!Number.isFinite(hi)) {
       hi = 0;
@@ -2029,10 +2023,6 @@ function drawEquity(
   let loIdx = iStart;
   let hiColor = "#aeb9cc";
   let loColor = "#aeb9cc";
-  const beforeStartOf = (model: EquityModel) =>
-    iStart > 0
-      ? (model.mtm[iStart - 1] ?? model.baseline)
-      : (model.mtm[iStart] ?? model.baseline);
   for (const { series, model } of models) {
     for (let i = iStart; i <= iEnd; i++) {
       const v = equityValueAt(model, i);
@@ -2048,19 +2038,6 @@ function drawEquity(
         loIdx = i;
         loColor = series.color;
       }
-    }
-    const before = beforeStartOf(model);
-    if (before > vMax) vMax = before;
-    if (before < vMin) vMin = before;
-    if (before > hiVal) {
-      hiVal = before;
-      hiIdx = iStart;
-      hiColor = series.color;
-    }
-    if (before < loVal) {
-      loVal = before;
-      loIdx = iStart;
-      loColor = series.color;
     }
   }
   if (!Number.isFinite(vMin) || !Number.isFinite(vMax)) {
@@ -2162,24 +2139,20 @@ function drawEquity(
   });
   ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
 
-  const leftEdgeX = Math.max(0, x(iStart) - bw / 2);
   const zeroY = Math.min(plotH, Math.max(0, y(0)));
 
   for (const { series, model } of models) {
     // Realized cumulative: faint dashed auxiliary step line in the
     // strategy's color (jumps at each exit bar).
-    const beforeRealized =
-      iStart > 0 ? (model.realized[iStart - 1] ?? model.baseline) : model.baseline;
-    const rpts: { x: number; v: number }[] = [{ x: leftEdgeX, v: beforeRealized }];
-    let prevR = beforeRealized;
+    // Per-bar step: horizontal across the bar's exact slot (same slot
+    // as the candle above), vertical jump at the slot boundary, so an
+    // exit's realized jump lands on the exit bar's slot, never half a
+    // bar early/late.
+    const rpts: { x: number; v: number }[] = [];
     for (let i = iStart; i <= iEnd; i++) {
       const v = model.realized[i] ?? model.baseline;
-      rpts.push({ x: x(i), v: prevR });
-      if (v !== prevR) rpts.push({ x: x(i), v });
-      prevR = v;
-    }
-    if (iEnd < lastIdx) {
-      rpts.push({ x: Math.min(plotW, x(iEnd) + bw / 2), v: prevR });
+      rpts.push({ x: x(i) - bw / 2, v });
+      rpts.push({ x: x(i) + bw / 2, v });
     }
     ctx.strokeStyle = hexA(series.color, 0.4);
     ctx.lineWidth = 1;
@@ -2192,22 +2165,20 @@ function drawEquity(
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Mark-to-market main polyline through bar centers, extended half a
-    // bar at both edges with the neighbouring value. Point i is the bar
-    // index (left edge = iStart-1) so the still-open segment can be drawn
-    // dashed instead of solid.
-    const pts: { x: number; v: number; i: number }[] = [
-      { x: leftEdgeX, v: beforeStartOf(model), i: iStart - 1 },
-    ];
+    // Mark-to-market main line as a per-bar step: each bar's value
+    // (holding = that bar's close, exit bar = realized) is drawn
+    // horizontally across the bar's exact slot — the same slot the
+    // candle occupies in the main chart — and jumps vertically at
+    // slot boundaries. The entry bar's slot therefore starts exactly
+    // under the entry candle/marker and the exit bar's slot exactly
+    // under the exit candle/marker; no diagonal interpolation can
+    // shift a peak/trough half a bar away from its candle. Point i is
+    // the bar index so the still-open segment can be drawn dashed.
+    const pts: { x: number; v: number; i: number }[] = [];
     for (let i = iStart; i <= iEnd; i++) {
-      pts.push({ x: x(i), v: equityValueAt(model, i), i });
-    }
-    if (iEnd < lastIdx) {
-      pts.push({
-        x: Math.min(plotW, x(iEnd) + bw / 2),
-        v: equityValueAt(model, iEnd),
-        i: iEnd,
-      });
+      const v = equityValueAt(model, i);
+      pts.push({ x: x(i) - bw / 2, v, i });
+      pts.push({ x: x(i) + bw / 2, v, i });
     }
 
     // Area fill toward the zero line, clamped to the plot edge when zero

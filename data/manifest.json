@@ -4,119 +4,120 @@
     "platform_version": 33,
     "runtime": "typescript",
     "slug": "tai-zhi-qi-tradovate-kan-pan-jie-mian",
-    "version_note": "策略一/二 + ER 遮罩 + 策略二組合遮罩（ER>0.2 且 CHOP<50 且重疊<0.6，預設單 ER）+ MAXMA/MINMA + VWAP + ER/CHOP/量比/TTM/重疊指標 + 逐 tick 預算（2026-12-14 最新版）"
+    "version_note": "策略一/二 + ER 遮罩 + 策略二組合遮罩 + 策略一+ER停損300（預設出場）+ 全期回測對照面板16列統一真實逐tick + 更新資料按鈕修復 + 增量匯入（只補新增）+ MAXMA/MINMA + VWAP + ER/CHOP/量比/TTM/重疊指標 + 逐tick預算（2026-12-15 最新版）"
   },
   "catalog_status": {
     "earliest": "2011-01-03",
-    "failed": 2,
+    "failed": 1,
     "fake": 886,
-    "imported": 3906,
+    "imported": 3907,
     "latest": "2026-12-13",
     "pending": 0
   },
   "coverage": {
     "max_day": "2026-12-11",
     "min_day": "2011-01-03",
-    "trading_days": 3906
+    "trading_days": 3907
   },
   "database": {
-    "dump_bytes": 49166172,
+    "dump_bytes": 49178671,
     "dump_file": "database.sql.gz",
     "dump_format": "sqlite3 .dump | gzip -9（同 m1 格式）",
-    "dump_sha256": "6126f4ea3462c6c08e6a76536b3c50e5177b075a79145e091117f826d4e9590e",
+    "dump_sha256": "f0e4dc7c18f9e0d874fd1d124ca12699c4542fb374ecc7d701da72fbbe2d0ccf",
     "encoding": "base64 -w 76，依序切分",
     "parts": [
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part01",
-        "sha256": "027f7187e8194f540ea231930a02b2f3fcce05b1e2657de635c74f3e212fcbcf"
+        "sha256": "e10a92fc427d82bebfbbc5547bff43fd739676ff4a45476f2e1a64422401bc5b"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part02",
-        "sha256": "cef9ef81c20fbcd451b06e1914ff54859fbc15b51f40e91ae54f7ebea57e0232"
+        "sha256": "63dae31aeb74514204f57f653f3fe40a0c3391970f8bcb0be8dcb66b625c20a3"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part03",
-        "sha256": "78023c302430ff6d0e60e39a7a0e998743a658d8c5bf2c3f9c952f044e59820c"
+        "sha256": "19b195a67448f674872274000d14642d918cc88df8c10071aa3b0139f0369b07"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part04",
-        "sha256": "fc76736d2b85a6729c799e27aec2c992923204c7740a85155456c8966ea13aab"
+        "sha256": "36eef386171133e32ef0b0d41942c6bee313bd9054131bf708ace3c6e6d75002"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part05",
-        "sha256": "fbef752089b912bd541a1533e023b490492a9b183d71e759fd92116e47314a5b"
+        "sha256": "21eab714dc761d86d7da86a87b8369d9d4f9ae58a1f678c5a0469123d4ffeb21"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part06",
-        "sha256": "03bd94b067333532980712d5baa90ace59b91677e71b54d0b6dbdbab60cabbad"
+        "sha256": "3eb4946bbc271feaa2992e4960e1b88a70536f6a07ac79efe9cb1f3dd1d42e00"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part07",
-        "sha256": "20e657c80354b7a562f5df43a57291d4b77e92d901b68ef0032ef819d8237fb8"
+        "sha256": "1ffe4fcdb90c53e9d68c23ee135dc35f5478ca40f93f261a47b477454749a915"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part08",
-        "sha256": "9b681a14069f63dccea22fdae95546bd4aebe2601be8ab64fd79050fff0fee9e"
+        "sha256": "c2cb5b1521cb6a032f60f75538f583d58477758040cbb869d4e2a5495ca913db"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part09",
-        "sha256": "fd947c24733d3242169dad85d4134c74bcb5569dcfabbf03157edd8d55a32070"
+        "sha256": "24f12e88256882bc842980cdd33759430740ce8cd6806e6ef260baaee5af7c42"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part10",
-        "sha256": "ff84cb1376a19271581772c289d392cd1484a580a642480753b9f8283d429e6e"
+        "sha256": "8d096d18ddd486958dc86001fd1906fce819d460538541f1aca0f3faa811a034"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part11",
-        "sha256": "1df7dfa8d770ed7f5fe19550f596c2a28d22fa48e89907a33586c9b5f01da995"
+        "sha256": "7ebe3e33e7234e48a5047771e01353d8271ab3692af163ee057f92fcab3ad4bf"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part12",
-        "sha256": "3721875239551516d3e76e135c30b3ff04f0ede4a8d320fc6c391f5a666b74bc"
+        "sha256": "f11bbf85dd5429fb9f08c12ce2d447e632fe8e5d87b3099f831ba57cd7b115fe"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part13",
-        "sha256": "56e97a582b153cca472816ab4659a2910049fcce4ef9b99943bc3cd74fb99bfa"
+        "sha256": "2e513ce44481bd98941f086bf5277f58124fab7256d62e87052a05f641a19411"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part14",
-        "sha256": "b5105c73cd3142688260d73ae73dd4bab0952236ad6ab76f6c4df0d7d82ff983"
+        "sha256": "d537f2aa145064cc9d3a2e2dd6b4233502a73fd26cca666688507c41d3ac553b"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part15",
-        "sha256": "2dd493f193a6cc6ad616fee1b583dfc6613b04dc15e15bfa8e043379fcdbcb90"
+        "sha256": "5f6d2e02e222982a085bee00ad6857f9553e8333ea3bf90d7253b02f5ef2b71c"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part16",
-        "sha256": "b5012e5bd688833827577963b7b4a1b2e8a7f68aa141bfbb7d7aad0f28b88e2b"
+        "sha256": "68674aa985ad5351821b10525db4293009680e4d043eb37c9c5d5883c32a563d"
       },
       {
-        "bytes": 2417461,
+        "bytes": 2434348,
         "file": "data/database.sql.gz.b64.part17",
-        "sha256": "2cefa19a7af90c8de04949d8ee1b0f94266bd96e3ee39ece7f8d4360c472b48f"
+        "sha256": "3f8f26a6f8b437c79a3554399a615f67721355d69d9cc72d8238e46e4629de82"
       }
     ],
     "restore": "cat data/database.sql.gz.b64.part* | base64 -d > database.sql.gz && sha256sum database.sql.gz && gunzip -c database.sql.gz | sqlite3 app.db"
   },
   "database_included": true,
   "database_note": "完整 DB dump 以 base64 分片隨 push 上傳（data/database.sql.gz.b64.part01..17，每片 ≤4MB）。還原：cat data/database.sql.gz.b64.part* | base64 -d > database.sql.gz，驗證 SHA256 後 gunzip 匯入 SQLite，見 EXPORT.md。",
-  "exported_at": "2026-12-14",
+  "exported_at": "2026-12-15",
+  "incremental_policy": "TICK 資料只補新增的：每日匯入與更新按鈕只掃當年+前一年 Drive 資料夾找新交易日，只下載 pending（新增）與最新交易日之後的 failed（新日暫時失敗重試），已匯入歷史永不重抓，舊損壞檔（2026-11-23）不自動重抓（檔案被替換或明確指定 dates 才重試）；逐 tick 預算由 checkpoint 接續、只算新交易日，全期重跑僅限手動 reset 或策略定義（checkpoint version）變更。",
   "latest": {
     "close": 36554,
     "contract": "202612",
@@ -127,14 +128,180 @@
     "prev_close": 38930,
     "volume": 139087
   },
+  "panel_16_rows": {
+    "checkpoint_last_day": "2026-12-11",
+    "note": "全期回測對照面板 16 列全為介面原始 tick 順序管線真實逐 tick（固定門檻、原始檔案列順序）；淨損益扣成本每邊 2 點。停損300列統計讀自策略一+ER+停損300 預算交易，其餘 15 列為面板模擬器累計。",
+    "rows": [
+      {
+        "closed": 403,
+        "gross_pnl": 26278,
+        "key": "1d-1-none",
+        "label": "策略一無遮罩",
+        "max_drawdown_net": 4926,
+        "net_pnl": 24666,
+        "timeframe": "日K",
+        "wins": 117
+      },
+      {
+        "closed": 196,
+        "gross_pnl": 24285,
+        "key": "1d-1-er",
+        "label": "策略一＋ER遮罩",
+        "max_drawdown_net": 5192,
+        "net_pnl": 23501,
+        "timeframe": "日K",
+        "wins": 73
+      },
+      {
+        "closed": 202,
+        "gross_pnl": 28698,
+        "key": "1d-1-er-stop300",
+        "label": "策略一＋ER遮罩＋停損300",
+        "max_drawdown_net": 1164,
+        "net_pnl": 27890,
+        "timeframe": "日K",
+        "wins": 74
+      },
+      {
+        "closed": 118,
+        "gross_pnl": 6888,
+        "key": "1d-1-er-chop",
+        "label": "策略一＋ER＋CHOP",
+        "max_drawdown_net": 9287,
+        "net_pnl": 6416,
+        "timeframe": "日K",
+        "wins": 47
+      },
+      {
+        "closed": 110,
+        "gross_pnl": 6476,
+        "key": "1d-1-combo",
+        "label": "策略一＋組合遮罩（ER＋CHOP＋重疊）",
+        "max_drawdown_net": 7155,
+        "net_pnl": 6036,
+        "timeframe": "日K",
+        "wins": 42
+      },
+      {
+        "closed": 399,
+        "gross_pnl": 5814,
+        "key": "1d-2-none",
+        "label": "策略二無遮罩",
+        "max_drawdown_net": 6222,
+        "net_pnl": 4218,
+        "timeframe": "日K",
+        "wins": 315
+      },
+      {
+        "closed": 190,
+        "gross_pnl": 13661,
+        "key": "1d-2-er",
+        "label": "策略二＋ER遮罩",
+        "max_drawdown_net": 3762,
+        "net_pnl": 12901,
+        "timeframe": "日K",
+        "wins": 151
+      },
+      {
+        "closed": 80,
+        "gross_pnl": 14071,
+        "key": "1d-2-combo",
+        "label": "策略二＋組合遮罩（ER＋CHOP＋重疊）",
+        "max_drawdown_net": 1688,
+        "net_pnl": 13751,
+        "timeframe": "日K",
+        "wins": 62
+      },
+      {
+        "closed": 7147,
+        "gross_pnl": 33833,
+        "key": "60m-1-none",
+        "label": "策略一無遮罩",
+        "max_drawdown_net": 14852,
+        "net_pnl": 5245,
+        "timeframe": "60K",
+        "wins": 1266
+      },
+      {
+        "closed": 4107,
+        "gross_pnl": 31413,
+        "key": "60m-1-er",
+        "label": "策略一＋ER遮罩",
+        "max_drawdown_net": 9831,
+        "net_pnl": 14985,
+        "timeframe": "60K",
+        "wins": 741
+      },
+      {
+        "closed": 6848,
+        "gross_pnl": -20171,
+        "key": "60m-2-none",
+        "label": "策略二無遮罩",
+        "max_drawdown_net": 49767,
+        "net_pnl": -47563,
+        "timeframe": "60K",
+        "wins": 5018
+      },
+      {
+        "closed": 3931,
+        "gross_pnl": -8881,
+        "key": "60m-2-er",
+        "label": "策略二＋ER遮罩",
+        "max_drawdown_net": 28946,
+        "net_pnl": -24605,
+        "timeframe": "60K",
+        "wins": 2897
+      },
+      {
+        "closed": 85124,
+        "gross_pnl": -11038,
+        "key": "5m-1-none",
+        "label": "策略一無遮罩",
+        "max_drawdown_net": 355515,
+        "net_pnl": -351534,
+        "timeframe": "5K",
+        "wins": 12830
+      },
+      {
+        "closed": 46429,
+        "gross_pnl": 12282,
+        "key": "5m-1-er",
+        "label": "策略一＋ER遮罩",
+        "max_drawdown_net": 185852,
+        "net_pnl": -173434,
+        "timeframe": "5K",
+        "wins": 7034
+      },
+      {
+        "closed": 79851,
+        "gross_pnl": -82582,
+        "key": "5m-2-none",
+        "label": "策略二無遮罩",
+        "max_drawdown_net": 402082,
+        "net_pnl": -401986,
+        "timeframe": "5K",
+        "wins": 40897
+      },
+      {
+        "closed": 43615,
+        "gross_pnl": -51643,
+        "key": "5m-2-er",
+        "label": "策略二＋ER遮罩",
+        "max_drawdown_net": 226216,
+        "net_pnl": -226103,
+        "timeframe": "5K",
+        "wins": 22377
+      }
+    ]
+  },
   "row_counts": {
-    "bars_1d": 3906,
-    "bars_1m": 3082063,
-    "bars_5m": 625930,
-    "bars_60m": 52231,
+    "bars_1d": 3907,
+    "bars_1m": 3082363,
+    "bars_5m": 625990,
+    "bars_60m": 52236,
     "catalog": 4794,
     "strategy_tick_checkpoint": 1,
-    "strategy_tick_trades": 1270
+    "strategy_tick_trades": 1472
   },
   "schedules": [
     {
@@ -145,13 +312,14 @@
         "refreshCatalog": true
       },
       "cron": "daily 07:56 Asia/Taipei",
-      "id": "tx-taifex-daily-import"
+      "id": "tx-taifex-daily-import",
+      "note": "增量：只補新增交易日"
     },
     {
       "action": "precomputeStrategyTicks",
       "cron": "interval 10m",
       "id": "tx-strategy-tick-precompute",
-      "note": "續跑逐 tick 預算至最新交易日"
+      "note": "由 checkpoint 接續逐 tick 預算，只算新交易日"
     }
   ],
   "source": {
@@ -166,60 +334,92 @@
     "groups": [
       {
         "closed_trades": 403,
+        "gross_points": 26278,
         "label": "策略一無遮罩",
         "masked": 0,
-        "net_points": 26278,
+        "net_max_drawdown": 4926,
+        "net_points": 24666,
         "open_trades": 0,
+        "stop_loss_exits": 0,
         "variant": 1,
-        "win_rate_pct": 29.0
+        "win_rate_pct": 29.0,
+        "wins": 117
       },
       {
         "closed_trades": 196,
+        "gross_points": 24285,
         "label": "策略一+ER遮罩",
         "masked": 1,
-        "net_points": 24285,
+        "net_max_drawdown": 5192,
+        "net_points": 23501,
         "open_trades": 0,
+        "stop_loss_exits": 0,
         "variant": 1,
-        "win_rate_pct": 37.2
+        "win_rate_pct": 37.2,
+        "wins": 73
+      },
+      {
+        "closed_trades": 202,
+        "gross_points": 28698,
+        "label": "策略一+ER遮罩+停損300（預設出場）",
+        "masked": 3,
+        "net_max_drawdown": 1164,
+        "net_points": 27890,
+        "open_trades": 0,
+        "stop_loss_exits": 14,
+        "variant": 1,
+        "win_rate_pct": 36.6,
+        "wins": 74
       },
       {
         "closed_trades": 399,
+        "gross_points": 5814,
         "label": "策略二無遮罩",
         "masked": 0,
-        "net_points": 5817,
+        "net_max_drawdown": 6222,
+        "net_points": 4218,
         "open_entry": {
           "day": "2026-12-07",
           "price": 40437
         },
         "open_trades": 1,
+        "stop_loss_exits": 0,
         "variant": 2,
-        "win_rate_pct": 79.2
+        "win_rate_pct": 78.9,
+        "wins": 315
       },
       {
         "closed_trades": 190,
+        "gross_points": 13661,
         "label": "策略二+ER遮罩",
         "masked": 1,
-        "net_points": 13686,
+        "net_max_drawdown": 3762,
+        "net_points": 12901,
         "open_entry": {
           "day": "2026-12-11",
-          "price": 39017
+          "price": 38880
         },
         "open_trades": 1,
+        "stop_loss_exits": 0,
         "variant": 2,
-        "win_rate_pct": 79.5
+        "win_rate_pct": 79.5,
+        "wins": 151
       },
       {
         "closed_trades": 80,
+        "gross_points": 14071,
         "label": "策略二+組合遮罩（ER+CHOP+重疊）",
         "masked": 2,
-        "net_points": 13997,
+        "net_max_drawdown": 1688,
+        "net_points": 13751,
         "open_trades": 0,
-        "realized_max_drawdown": 1684,
+        "stop_loss_exits": 0,
         "variant": 2,
-        "win_rate_pct": 77.5
+        "win_rate_pct": 77.5,
+        "wins": 62
       }
     ],
-    "note": "五組伺服器端逐 tick 預算（策略一/二 × ER 遮罩關/開，加策略二組合遮罩 masked=2），站上/跌破以 TICK 判定；ER 遮罩=前一交易日日K ER20>0.2 才進場、組合遮罩再加 CHOP14<50 且近 5 根重疊率<0.6，只做多、進場後照原規則出場，介面預設單 ER。統計未扣費稅。"
+    "note": "六組伺服器端逐 tick 預算（策略一/二 × ER 遮罩關/開，加策略二組合遮罩 masked=2、策略一+ER+停損300 masked=3），站上/跌破以 TICK 判定、固定門檻、原始檔案列順序；圖表累積損益顯示毛損益，面板/淨值扣成本每邊 2 點。"
   },
   "timezone": "Asia/Taipei",
   "verification": {
@@ -230,6 +430,6 @@
       "max_ma5_ma10": 39875,
       "min_ma5_ma10": 38415
     },
-    "unit_tests": "bun test: 117 pass（indicators + strategy + chart）"
+    "unit_tests": "bun test: 130 pass（indicators + strategy + chart）"
   }
 }

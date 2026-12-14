@@ -1,26 +1,39 @@
 // MA-breakout strategies (long only, max 1 contract, no pyramiding, no
-// short). Two variants share the same simulator; only the entry/exit
-// thresholds swap:
-//   strategy 1: flat + price > MAX(MA5, MA10, MA20) buys 1 contract,
-//               holding + price < MIN(MA5, MA10, MA20) closes it.
-//   strategy 2: flat buys 1 contract only on an upward CROSS of
-//               MIN(MA5, MA10, MA20): the previous tick was below its
-//               MIN and this tick is above its MIN. Merely being above
-//               MIN does not buy — after an exit inside the MIN..MAX
-//               band, price must first dip below MIN and cross back
-//               above it before re-entering. Holding closes only on a
-//               downward CROSS of MAX: the previous tick was above its
-//               MAX and this tick is below its MAX. Merely being below
-//               MAX does not close — a position entered inside the
-//               MIN..MAX band (or one that drops straight through the
-//               band) stays open until price first trades above MAX
-//               and then crosses back below it.
+// short), judged tick by tick against FIXED thresholds that are known
+// before the bucket (trading day on daily bars) starts. For a bucket,
+// let mean4/mean9/mean19 be the means of the last 4/9/19 COMPLETED bar
+// closes before it (a completed daily close is that day's last tick
+// price of the near-month contract); MAX = max(mean4, mean9, mean19)
+// and MIN = min(mean4, mean9, mean19), constant for every tick in the
+// bucket. This is the exact equivalent of comparing the tick with the
+// forming-bar MA5/MA10/MA20 (tick > MAk with the tick as the forming
+// close iff tick > mean of the previous k-1 closes), written so the
+// threshold never moves with the tick being judged and a crossing
+// compares the previous tick and this tick against the SAME fixed
+// threshold — the offline tick backtest caliber. Two variants share
+// the simulator; only the entry/exit thresholds swap:
+//   strategy 1 (state trigger): flat + tick > MAX buys 1 contract,
+//               holding + tick < MIN closes it.
+//   strategy 2 (crossing trigger): flat buys 1 contract only on an
+//               upward CROSS of MIN: previous tick < MIN and this
+//               tick > MIN (same fixed MIN). Merely being above MIN
+//               does not buy — after an exit inside the MIN..MAX band,
+//               price must first dip below MIN and cross back above
+//               it before re-entering. Holding closes only on a
+//               downward CROSS of MAX: previous tick > MAX and this
+//               tick < MAX (same fixed MAX). Merely being below MAX
+//               does not close — a position entered inside the band
+//               (or one that drops straight through it) stays open
+//               until price first trades above MAX and then crosses
+//               back below it. The previous tick may be the previous
+//               bucket's last tick (previous trading day's last tick
+//               on daily bars); it is still compared with THIS
+//               bucket's fixed threshold, exactly like the offline run.
 // Equality never triggers, and one tick cannot both enter and exit
-// (or close and re-enter).
-// MA values include the forming bar (its close = current tick price), the
-// same calculation the chart's MA indicators use; the strategy runs whether
-// or not the MA indicator lines are shown. No trades until MA20 has warmed
-// up (19 completed bars in the current segment + the forming bar).
+// (or close and re-enter). No trades until 19 completed closes exist
+// in the current segment (the MA20 warm-up); the previous tick price
+// is tracked through warm-up so the first eligible bucket's first
+// tick can already cross.
 //
 // The simulator is fed one tick at a time (backtest replay, and the
 // server-side precompute behind live daily mode) or one bar close at a
@@ -51,8 +64,9 @@ export interface Trade {
   /** Bar key (s) of the bucket containing the entry, for chart markers. */
   entryBucketS: number;
   /**
-   * Entry trigger threshold at the entry tick: strategy 1 =
-   * MAX(MA5,MA10,MA20), strategy 2 = MIN(...). Both variants are
+   * Fixed entry threshold in effect on the entry bucket (known before
+   * the bucket starts): strategy 1 = MAX = max(mean of last 4/9/19
+   * completed closes), strategy 2 = MIN = min(...). Both variants are
    * long only, with or without the ER mask.
    */
   entryThreshold: number;
@@ -76,13 +90,18 @@ export interface Trade {
   exitPrice: number | null;
   exitBucketS: number | null;
   /**
-   * Exit trigger threshold at the exit tick: strategy 1 =
-   * MIN(MA5,MA10,MA20), strategy 2 = MAX(...).
+   * Fixed exit threshold in effect on the exit bucket: strategy 1 =
+   * MIN, strategy 2 = MAX (see entryThreshold). For a stop-loss exit
+   * this is the stop price (entryPrice - 300) instead.
    */
   exitThreshold: number | null;
-  /** "signal" = MA threshold exit; null while the trade is open. The
-   * ER mask never force-closes, so there is no mask exit reason. */
-  exitReason: "signal" | null;
+  /**
+   * "signal" = fixed-threshold exit; "stopLoss" = 策略一+ER 停損300
+   * exit (holding tick <= entryPrice - 300, whichever of the stop and
+   * tick < MIN is reached first); null while the trade is open. The
+   * ER mask never force-closes, so there is no mask exit reason.
+   */
+  exitReason: "signal" | "stopLoss" | null;
 }
 
 export interface StrategyState {
@@ -96,15 +115,15 @@ export interface StrategyState {
   bucketDay: string;
   bucketClose: number;
   /**
-   * Previous evaluated tick's price and MAX/MIN MA, for strategy 2's
-   * crossing entries and exits. Null before the first warmed-up tick and cleared
-   * whenever MA20 is not warmed up (warm-up / segment gap), so a cross
-   * is never judged against a stale pre-gap tick. Updated on every
-   * evaluated tick regardless of position or ER gate.
+   * Previous tick's price, for strategy 2's crossing entries and
+   * exits. Tracked on every tick (including warm-up, so the first
+   * eligible bucket can cross against the previous bucket's last
+   * tick) regardless of position or ER gate, and compared with the
+   * CURRENT bucket's fixed threshold. Cleared only across a >16-day
+   * segment gap, so a cross is never judged against a stale pre-gap
+   * tick.
    */
   prevPrice: number | null;
-  prevMaxMa: number | null;
-  prevMinMa: number | null;
   trades: Trade[];
   open: Trade | null;
   nextId: number;
@@ -139,7 +158,10 @@ function recomputeSums(s: {
   s.sum4 = sum4;
 }
 
-export function createStrategyState(prevCloses: number[] = []): StrategyState {
+export function createStrategyState(
+  prevCloses: number[] = [],
+  prevPrice: number | null = prevCloses[prevCloses.length - 1] ?? null,
+): StrategyState {
   const s: StrategyState = {
     prevCloses: prevCloses.slice(-19),
     sum4: 0,
@@ -148,9 +170,7 @@ export function createStrategyState(prevCloses: number[] = []): StrategyState {
     bucketS: null,
     bucketDay: "",
     bucketClose: 0,
-    prevPrice: null,
-    prevMaxMa: null,
-    prevMinMa: null,
+    prevPrice,
     trades: [],
     open: null,
     nextId: 1,
@@ -207,26 +227,39 @@ export interface StrategyTick {
   bucketS: number;
 }
 
-export interface MaValues {
-  ma5: number;
-  ma10: number;
-  ma20: number;
+/**
+ * Fixed thresholds for one bucket, from the completed closes before
+ * it only: mean4/mean9/mean19 are the means of the last 4/9/19
+ * completed closes, max/min their extremes. Constant within the
+ * bucket and known before its first tick.
+ */
+export interface FixedThresholds {
+  mean4: number;
+  mean9: number;
+  mean19: number;
+  max: number;
+  min: number;
 }
 
 /**
- * Bucket rollover + MA snapshot for one tick, shared by the plain and
- * the ER-masked simulators. Finalizes the previous forming bar's
- * close into the MA history before evaluating the tick, mirroring the
- * chart. Returns null until MA20 has warmed up (19 completed bars in
- * the current segment + the forming bar).
+ * Bucket rollover + fixed-threshold snapshot for one tick, shared by
+ * the plain and the ER-masked simulators. Finalizes the previous
+ * forming bar's close (its last tick price) into the close history
+ * before evaluating the tick. Returns null until 19 completed closes
+ * exist in the current segment. A >16-day segment gap clears the
+ * close history and the previous-tick crossing reference.
  */
-function advanceBucket(s: StrategyState, tick: StrategyTick): MaValues | null {
+function advanceBucket(
+  s: StrategyState,
+  tick: StrategyTick,
+): FixedThresholds | null {
   if (s.bucketS === null) {
     s.bucketS = tick.bucketS;
     s.bucketDay = tick.day;
   } else if (tick.bucketS !== s.bucketS) {
     if (dayMs(tick.day) - dayMs(s.bucketDay) > SEGMENT_GAP_MS) {
       s.prevCloses = [];
+      s.prevPrice = null;
     } else {
       s.prevCloses.push(s.bucketClose);
       if (s.prevCloses.length > 19) {
@@ -240,31 +273,16 @@ function advanceBucket(s: StrategyState, tick: StrategyTick): MaValues | null {
   s.bucketClose = tick.price;
 
   if (s.prevCloses.length < 19) return null;
+  const mean4 = s.sum4 / 4;
+  const mean9 = s.sum9 / 9;
+  const mean19 = s.sum19 / 19;
   return {
-    ma5: (s.sum4 + tick.price) / 5,
-    ma10: (s.sum9 + tick.price) / 10,
-    ma20: (s.sum19 + tick.price) / 20,
+    mean4,
+    mean9,
+    mean19,
+    max: Math.max(mean4, mean9, mean19),
+    min: Math.min(mean4, mean9, mean19),
   };
-}
-
-/**
- * Record this tick as the crossing reference for the next one. A null
- * MA snapshot (warm-up / segment gap) clears the reference instead.
- */
-function recordPrevTick(
-  s: StrategyState,
-  tick: StrategyTick,
-  mas: MaValues | null,
-): void {
-  if (!mas) {
-    s.prevPrice = null;
-    s.prevMaxMa = null;
-    s.prevMinMa = null;
-    return;
-  }
-  s.prevPrice = tick.price;
-  s.prevMaxMa = Math.max(mas.ma5, mas.ma10, mas.ma20);
-  s.prevMinMa = Math.min(mas.ma5, mas.ma10, mas.ma20);
 }
 
 function openTrade(
@@ -301,7 +319,7 @@ function closeOpenTrade(
   s: StrategyState,
   tick: StrategyTick,
   threshold: number | null,
-  reason: "signal",
+  reason: "signal" | "stopLoss",
 ): void {
   if (!s.open) return;
   s.open.exitTs = tick.ts;
@@ -314,60 +332,53 @@ function closeOpenTrade(
 }
 
 /**
- * Feed one tick. Returns true when a trade opened or closed on this tick.
- * Bucket rollover finalizes the previous forming bar's close into the MA
- * history before evaluating the tick, mirroring the chart.
+ * Feed one tick. Returns true when a trade opened or closed on this
+ * tick. The tick is judged against the bucket's fixed thresholds
+ * (completed closes only, known before the bucket starts); strategy
+ * 2's crossing compares the previous tick and this tick against the
+ * same fixed threshold.
  */
 export function applyStrategyTick(
   s: StrategyState,
   tick: StrategyTick,
   variant: StrategyVariant = 1,
 ): boolean {
-  const mas = advanceBucket(s, tick);
-  // MA20 needs 19 completed closes + the forming bar; before that the
-  // strategy does not trade.
-  if (!mas) {
-    recordPrevTick(s, tick, null);
+  const thr = advanceBucket(s, tick);
+  // 19 completed closes are needed for the fixed thresholds; before
+  // that the strategy does not trade, but the tick price is still
+  // tracked so the first eligible bucket can cross against it.
+  if (!thr) {
+    s.prevPrice = tick.price;
     return false;
   }
-  const maxMa = Math.max(mas.ma5, mas.ma10, mas.ma20);
-  const minMa = Math.min(mas.ma5, mas.ma10, mas.ma20);
-  // Strategy 1 enters above MAX and exits below MIN (both level
-  // triggers). Strategy 2 is crossing-triggered on both sides: entry
-  // needs the previous tick below its MIN and this tick above its MIN
-  // (being above MIN alone never buys, so an exit inside the band is
-  // not immediately re-bought), and exit needs the previous tick above
-  // its MAX and this tick below its MAX. The entry tick itself never
-  // also exits: only one branch runs per tick.
+  // Strategy 1 is state-triggered (tick > MAX buys, tick < MIN
+  // closes). Strategy 2 is crossing-triggered on both sides against
+  // the same fixed threshold: entry needs previous tick < MIN and
+  // this tick > MIN (being above MIN alone never buys, so an exit
+  // inside the band is not immediately re-bought), exit needs
+  // previous tick > MAX and this tick < MAX. The entry tick itself
+  // never also exits: only one branch runs per tick.
   let changed = false;
   if (s.open === null) {
-    const entryThreshold = variant === 2 ? minMa : maxMa;
+    const entryThreshold = variant === 2 ? thr.min : thr.max;
     const enter =
       variant === 2
-        ? s.prevPrice !== null &&
-          s.prevMinMa !== null &&
-          s.prevPrice < s.prevMinMa &&
-          tick.price > minMa
-        : tick.price > maxMa;
+        ? s.prevPrice !== null && s.prevPrice < thr.min && tick.price > thr.min
+        : tick.price > thr.max;
     if (enter) {
       openTrade(s, tick, "long", entryThreshold, null);
       changed = true;
     }
   } else if (variant === 2) {
-    if (
-      s.prevPrice !== null &&
-      s.prevMaxMa !== null &&
-      s.prevPrice > s.prevMaxMa &&
-      tick.price < maxMa
-    ) {
-      closeOpenTrade(s, tick, maxMa, "signal");
+    if (s.prevPrice !== null && s.prevPrice > thr.max && tick.price < thr.max) {
+      closeOpenTrade(s, tick, thr.max, "signal");
       changed = true;
     }
-  } else if (tick.price < minMa) {
-    closeOpenTrade(s, tick, minMa, "signal");
+  } else if (tick.price < thr.min) {
+    closeOpenTrade(s, tick, thr.min, "signal");
     changed = true;
   }
-  recordPrevTick(s, tick, mas);
+  s.prevPrice = tick.price;
   return changed;
 }
 
@@ -394,14 +405,18 @@ export function simulateBars(bars: Bar[], variant: StrategyVariant = 1): Trade[]
 // indicators — the entry day itself never contributes, so the gate
 // uses no forming-bar / future data and is constant within a trading
 // day. Two mask modes:
-//   "er"    (default, both variants): previous day's daily ER20
-//           strictly above ER_TREND_THRESHOLD (0.2).
-//   "combo" （策略二 only, user-selectable): ER20 > 0.2 AND daily
-//           CHOP14 < CHOP_THRESHOLD (50) AND daily 5-bar overlap rate
-//           < OVERLAP_THRESHOLD (0.6), all as of the previous trading
-//           day. This triple was picked as the best of many compared
-//           filter combinations, so it carries overfitting risk; the
-//           UI labels it as such and the default stays single-ER.
+//   "er"      (default, both variants): previous day's daily ER20
+//             strictly above ER_TREND_THRESHOLD (0.2).
+//   "er-chop" （策略一 comparison-panel row only; not a UI mask
+//             option): ER20 > 0.2 AND daily CHOP14 < CHOP_THRESHOLD
+//             (50), as of the previous trading day.
+//   "combo"   （策略二 user-selectable; also a 策略一 comparison-panel
+//             row): ER20 > 0.2 AND daily CHOP14 < CHOP_THRESHOLD
+//             (50) AND daily 5-bar overlap rate < OVERLAP_THRESHOLD
+//             (0.6), all as of the previous trading day. This triple
+//             was picked as the best of many compared filter
+//             combinations, so it carries overfitting risk; the UI
+//             labels it as such and the default stays single-ER.
 // The gate values use the OFFLINE backtest definitions (see
 // makePrevDayGateLookup), which differ from the chart's display
 // indicators for overlap: the mask averages the last 5 completed
@@ -425,7 +440,18 @@ export function simulateBars(bars: Bar[], variant: StrategyVariant = 1): Trade[]
 // plain strategies.
 
 /** Which entry gate a masked simulator uses. */
-export type MaskMode = "er" | "combo";
+export type MaskMode = "er" | "er-chop" | "combo";
+
+/**
+ * 策略一+ER exit mode (user-selectable, default 停損300): "original"
+ * exits only on tick < MIN; "stop300" additionally exits on the
+ * first holding tick <= entryPrice - STOP_LOSS_POINTS, whichever of
+ * the stop and tick < MIN is reached first. After a stop exit the
+ * state trigger can re-enter on a later tick (tick > MAX with the
+ * ER gate open); the exit tick itself never re-enters.
+ */
+export type ExitMode = "original" | "stop300";
+export const STOP_LOSS_POINTS = 300;
 
 /**
  * Previous trading day's confirmed daily gate indicators for an entry
@@ -541,22 +567,25 @@ export function gateIsOpen(gate: GateValues | null, mode: MaskMode): boolean {
     return false;
   }
   if (mode === "er") return true;
-  return (
-    gate.chop !== null &&
-    gate.chop < CHOP_THRESHOLD &&
-    gate.overlap !== null &&
-    gate.overlap < OVERLAP_THRESHOLD
-  );
+  if (gate.chop === null || gate.chop >= CHOP_THRESHOLD) return false;
+  if (mode === "er-chop") return true;
+  return gate.overlap !== null && gate.overlap < OVERLAP_THRESHOLD;
 }
 
 export interface ErMaskedStrategyState {
-  /** MA machinery + trades, shared with the plain simulator. */
+  /** Fixed-threshold machinery + trades, shared with the plain simulator. */
   base: StrategyState;
   gateForDay: GateForDay;
   /** Which strategy's thresholds trade behind the gate. */
   variant: StrategyVariant;
-  /** "er" = single-ER gate; "combo" = ER+CHOP+overlap (策略二 only). */
+  /** "er" = single-ER gate; "er-chop" = ER+CHOP; "combo" = ER+CHOP+overlap. */
   mode: MaskMode;
+  /**
+   * Fixed stop-loss distance in points below the entry price
+   * （策略一+ER 停損300), or null for the original exit only. Only
+   * the 策略一 single-ER combination is ever created with a stop.
+   */
+  stopLossPoints: number | null;
   /** Trading day the cached gate values belong to (null before tick 1). */
   gateDay: string | null;
   /** Previous trading day's gate values for gateDay (null = closed). */
@@ -568,12 +597,14 @@ export function createErMaskedStrategyState(
   gateForDay: GateForDay,
   variant: StrategyVariant = 1,
   mode: MaskMode = "er",
+  stopLossPoints: number | null = null,
 ): ErMaskedStrategyState {
   return {
     base: createStrategyState(prevCloses),
     gateForDay,
     variant,
     mode,
+    stopLossPoints,
     gateDay: null,
     gate: null,
   };
@@ -597,40 +628,42 @@ export function applyErMaskedStrategyTick(
   tick: StrategyTick,
 ): boolean {
   const base = s.base;
-  const mas = advanceBucket(base, tick);
+  const thr = advanceBucket(base, tick);
   // The gate is per trading day (previous day's confirmed daily
   // indicators), so it is resolved once when the trading day rolls over.
   if (s.gateDay !== tick.day) {
     s.gateDay = tick.day;
     s.gate = s.gateForDay(tick.day);
   }
-  if (!mas) {
-    recordPrevTick(base, tick, null);
+  if (!thr) {
+    base.prevPrice = tick.price;
     return false;
   }
-  const maxMa = Math.max(mas.ma5, mas.ma10, mas.ma20);
-  const minMa = Math.min(mas.ma5, mas.ma10, mas.ma20);
   let changed = false;
   if (base.open === null) {
     const enter =
       s.variant === 2
         ? base.prevPrice !== null &&
-          base.prevMinMa !== null &&
-          base.prevPrice < base.prevMinMa &&
-          tick.price > minMa
-        : tick.price > maxMa;
+          base.prevPrice < thr.min &&
+          tick.price > thr.min
+        : tick.price > thr.max;
     if (gateIsOpen(s.gate, s.mode) && enter) {
       openTrade(
         base,
         tick,
         "long",
-        s.variant === 2 ? minMa : maxMa,
+        s.variant === 2 ? thr.min : thr.max,
         // Record only the values the mode actually gated on: combo
-        // trades carry all three, single-ER trades leave CHOP/overlap
-        // null so the list never implies they were checked.
+        // trades carry all three, er-chop trades leave overlap null,
+        // single-ER trades leave CHOP/overlap null so the list never
+        // implies they were checked.
         s.mode === "combo"
           ? s.gate
-          : { er: s.gate?.er ?? null, chop: null, overlap: null },
+          : {
+              er: s.gate?.er ?? null,
+              chop: s.mode === "er-chop" ? (s.gate?.chop ?? null) : null,
+              overlap: null,
+            },
       );
       changed = true;
     }
@@ -639,18 +672,32 @@ export function applyErMaskedStrategyTick(
     // downward cross of MAX only, never a gate forced close.
     if (
       base.prevPrice !== null &&
-      base.prevMaxMa !== null &&
-      base.prevPrice > base.prevMaxMa &&
-      tick.price < maxMa
+      base.prevPrice > thr.max &&
+      tick.price < thr.max
     ) {
-      closeOpenTrade(base, tick, maxMa, "signal");
+      closeOpenTrade(base, tick, thr.max, "signal");
       changed = true;
     }
-  } else if (tick.price < minMa) {
-    closeOpenTrade(base, tick, minMa, "signal");
-    changed = true;
+  } else {
+    // 策略一 exit: tick < MIN, plus (停損300 mode) the first holding
+    // tick <= entryPrice - 300 — whichever level is reached first as
+    // price falls. When one tick gaps through both, the higher level
+    // was reached first, so it names the exit reason; the exit price
+    // is that tick either way. Re-entry is the state trigger on a
+    // later tick (tick > MAX with the gate open), never this tick.
+    const stopPrice =
+      s.stopLossPoints !== null
+        ? base.open.entryPrice - s.stopLossPoints
+        : null;
+    if (tick.price < thr.min && (stopPrice === null || thr.min >= stopPrice)) {
+      closeOpenTrade(base, tick, thr.min, "signal");
+      changed = true;
+    } else if (stopPrice !== null && tick.price <= stopPrice) {
+      closeOpenTrade(base, tick, stopPrice, "stopLoss");
+      changed = true;
+    }
   }
-  recordPrevTick(base, tick, mas);
+  base.prevPrice = tick.price;
   return changed;
 }
 
@@ -660,8 +707,9 @@ export function simulateBarsErMasked(
   gateForDay: GateForDay,
   variant: StrategyVariant = 1,
   mode: MaskMode = "er",
+  stopLossPoints: number | null = null,
 ): Trade[] {
-  const s = createErMaskedStrategyState([], gateForDay, variant, mode);
+  const s = createErMaskedStrategyState([], gateForDay, variant, mode, stopLossPoints);
   for (const bar of bars) {
     applyErMaskedStrategyTick(s, {
       ts: bar.ts,

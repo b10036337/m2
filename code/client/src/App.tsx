@@ -35,8 +35,10 @@ import {
   prevClosesFromHistory,
   simulateBars,
   simulateBarsErMasked,
+  STOP_LOSS_POINTS,
   summarizeTrades,
   type ErMaskedStrategyState,
+  type ExitMode,
   type MaskMode,
   type StrategyState,
   type StrategySummary,
@@ -194,14 +196,24 @@ function barTsOf(ts: number, tf: Tf): number {
  * date from ts alone would shift it one day back (-1) versus the
  * trading day shown everywhere else on the chart.
  */
+// Actual Taipei calendar date-time of the tick. Night-session ticks
+// belong to the next trading day (15:00 previous evening), so mixing
+// the trading-day date with the tick's clock time made entries look
+// later than same-day exits; show the real date/time and append the
+// trading day (the 日K bucket the marker/equity slot sits on) when it
+// differs.
 function fmtTickTime(ts: number, tradingDay: string): string {
   const d = new Date(ts + 8 * 3600_000);
+  const actualDay = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
   const hh = String(d.getUTCHours()).padStart(2, "0");
   const mi = String(d.getUTCMinutes()).padStart(2, "0");
   const ss = String(d.getUTCSeconds()).padStart(2, "0");
   const ms = ts % 1000;
   const frac = ms !== 0 ? `.${String(Math.floor(ms / 10)).padStart(2, "0")}` : "";
-  return `${fmtDay(tradingDay)} ${hh}:${mi}:${ss}${frac}`;
+  const base = `${fmtDay(actualDay)} ${hh}:${mi}:${ss}${frac}`;
+  return actualDay === tradingDay
+    ? base
+    : `${base}（交易日 ${tradingDay.slice(5).replace("-", "/")}）`;
 }
 
 interface DayTicks {
@@ -308,6 +320,8 @@ interface TradeRowProps {
   exitPrice: number | null;
   exitThreshold: number | null;
   exitThresholdLabel: string;
+  /** "stopLoss" exits label the stop price instead of MIN門檻. */
+  exitReason?: Trade["exitReason"];
   holding: string;
   pnl: number;
   cumPnl: number;
@@ -348,8 +362,13 @@ const TradeRow = memo(function TradeRow(props: TradeRowProps) {
         {props.exitPrice !== null ? props.exitPrice.toLocaleString() : "—"}
         {props.isOpen && <span className="block text-[10px] text-[#7d8aa0]">目前價</span>}
         {!props.isOpen && props.exitThreshold !== null && (
-          <span className="block text-[10px] text-[#7d8aa0]">
-            {props.exitThresholdLabel} {props.exitThreshold.toFixed(1)}
+          <span
+            className="block text-[10px]"
+            style={{ color: props.exitReason === "stopLoss" ? "#ff8a94" : "#7d8aa0" }}
+          >
+            {props.exitReason === "stopLoss"
+              ? `停損300 · 停損價 ${props.exitThreshold.toLocaleString()}`
+              : `${props.exitThresholdLabel} ${props.exitThreshold.toFixed(1)}`}
           </span>
         )}
       </td>
@@ -434,19 +453,214 @@ interface StrategyPanelProps {
    */
   maskMode?: MaskMode;
   onMaskModeChange?: (mode: MaskMode) => void;
+  /**
+   * Exit mode selector （原出場 / 停損300）, shown only for 策略一 with
+   * the ER mask on; default 停損300.
+   */
+  exitMode?: ExitMode;
+  onExitModeChange?: (mode: ExitMode) => void;
   /** Tick precompute still catching up: stats are partial, not final. */
   partial?: boolean;
+}
+
+// 全期真實逐 tick 回測對照：16 列全部由伺服器預算以介面原始檔案
+// 列順序、近月最小到期逐 tick 跑出（getStrategyPanelStats），不再
+// 硬編碼任何離線數字。口徑與日K五組一致：MAX/MIN 門檻為該週期前
+// 已完成 K 收盤（收盤＝該 K 最後一筆 tick 價）前4/9/19均值的
+// 最大／最小，K 開始前即固定；策略一狀態觸發、策略二穿越觸發
+// （前一 tick 與當 tick 跟同一固定門檻比）；遮罩門檻用前一交易日
+// 日K ER20/CHOP14/重疊率。筆數/勝率/損益/回撤皆為已平倉已實現，
+// 損益扣成本每邊 2 點；未平倉不計入、另標進場價。策略一
+// ER+CHOP／ER+CHOP+重疊僅對照，介面未提供此遮罩選項，永不反白。
+type PanelStatsResponse = ApiResponse<typeof api, "getStrategyPanelStats">;
+type PanelStatsRow = PanelStatsResponse["rows"][number];
+
+interface BacktestRowDef {
+  tfLabel: string;
+  tf: PanelStatsRow["tf"];
+  label: string;
+  variant: StrategyVariant;
+  mask: PanelStatsRow["mask"];
+}
+const BACKTEST_ROW_DEFS: BacktestRowDef[] = [
+  { tfLabel: "日K", tf: "1d", label: "策略一", variant: 1, mask: "none" },
+  { tfLabel: "日K", tf: "1d", label: "策略一＋ER遮罩", variant: 1, mask: "er" },
+  { tfLabel: "日K", tf: "1d", label: "策略一＋ER遮罩＋停損300", variant: 1, mask: "er-stop300" },
+  { tfLabel: "日K", tf: "1d", label: "策略一＋ER+CHOP", variant: 1, mask: "er-chop" },
+  { tfLabel: "日K", tf: "1d", label: "策略一＋ER+CHOP+重疊", variant: 1, mask: "combo" },
+  { tfLabel: "日K", tf: "1d", label: "策略二", variant: 2, mask: "none" },
+  { tfLabel: "日K", tf: "1d", label: "策略二＋ER遮罩", variant: 2, mask: "er" },
+  { tfLabel: "日K", tf: "1d", label: "策略二＋組合遮罩", variant: 2, mask: "combo" },
+  { tfLabel: "60K", tf: "60m", label: "策略一", variant: 1, mask: "none" },
+  { tfLabel: "60K", tf: "60m", label: "策略一＋ER遮罩", variant: 1, mask: "er" },
+  { tfLabel: "60K", tf: "60m", label: "策略二", variant: 2, mask: "none" },
+  { tfLabel: "60K", tf: "60m", label: "策略二＋ER遮罩", variant: 2, mask: "er" },
+  { tfLabel: "5K", tf: "5m", label: "策略一", variant: 1, mask: "none" },
+  { tfLabel: "5K", tf: "5m", label: "策略一＋ER遮罩", variant: 1, mask: "er" },
+  { tfLabel: "5K", tf: "5m", label: "策略二", variant: 2, mask: "none" },
+  { tfLabel: "5K", tf: "5m", label: "策略二＋ER遮罩", variant: 2, mask: "er" },
+];
+
+function BacktestComparison(props: {
+  variant: StrategyVariant;
+  maskFilterOn: boolean;
+  maskMode: MaskMode;
+  exitMode: ExitMode;
+  upColor: string;
+  downColor: string;
+}) {
+  const currentMask = !props.maskFilterOn
+    ? "none"
+    : props.variant === 2 && props.maskMode === "combo"
+      ? "combo"
+      : props.variant === 1 && props.exitMode === "stop300"
+        ? "er-stop300"
+        : "er";
+  // Server-side panel pass over the same tick stream as the live
+  // daily precompute; poll while it is still catching up so the
+  // table fills in without a reload.
+  const panelQuery = useQuery({
+    queryKey: ["strategyPanelStats"],
+    queryFn: () => api.getStrategyPanelStats({}),
+    refetchInterval: (query) =>
+      query.state.data && !query.state.data.progress.done ? 15000 : false,
+  });
+  const progress = panelQuery.data?.progress ?? null;
+  const rowByKey = new Map(
+    (panelQuery.data?.rows ?? []).map((row) => [row.key, row]),
+  );
+  const rangeText =
+    progress?.firstDay && progress?.lastDay
+      ? `${progress.firstDay}～${progress.lastDay}，共 ${progress.totalDays.toLocaleString()} 個交易日`
+      : "全期";
+  return (
+    <div className="px-1 pb-2">
+      <p className="px-2 pb-1.5 text-xs text-[#7d8aa0]">
+        全期真實逐 tick 回測對照（{rangeText}）：16 列統一用介面原始
+        檔案列順序、近月最小到期逐筆判定，站上／跌破以每一筆 TICK
+        判定；MAX/MIN 門檻用該週期前已完成 K 收盤（收盤＝該 K
+        最後一筆 TICK 價）前4/9/19均值的最大／最小，K 開始前即固定；
+        策略一狀態觸發（空手 tick&gt;MAX 即買、持倉 tick&lt;MIN 即賣；
+        停損300列另加持倉 tick≤進場價−300 即停損出場、與 tick&lt;MIN
+        先到先出，出場後 tick&gt;MAX 且 ER 成立可再進場），
+        策略二穿越觸發（前一 tick 與當 tick 跟同一固定門檻比）；遮罩
+        門檻用前一交易日日K ER20（&gt;0.2）／CHOP14（&lt;50）／重疊率
+        （&lt;0.6）。筆數、勝率、損益、回撤皆為已平倉已實現，損益已扣
+        成本每邊 2 點，未平倉不計入（另標進場價）；策略一
+        ER+CHOP／ER+CHOP+重疊僅對照，介面未提供此遮罩選項。
+        上方即時統計為同一批逐 tick 交易（未扣費稅、含未平倉）。
+        反白列＝目前選擇的日K組合。
+      </p>
+      {panelQuery.isLoading && (
+        <p className="px-2 pb-1.5 text-xs text-[#f5c542]">載入面板統計中…</p>
+      )}
+      {panelQuery.isError && (
+        <p className="px-2 pb-1.5 text-xs text-[#ff8a94]">
+          面板統計載入失敗：
+          {panelQuery.error instanceof Error
+            ? panelQuery.error.message
+            : "未知錯誤"}
+        </p>
+      )}
+      {progress && !progress.done && (
+        <p className="px-2 pb-1.5 text-xs text-[#f5c542]">
+          面板逐 tick 預算計算中
+          {progress.computedThroughDay
+            ? `：已算至 ${progress.computedThroughDay}（${progress.computedDays.toLocaleString()}/${progress.totalDays.toLocaleString()} 個交易日），以下為部分期間數字，非全期結果`
+            : panelQuery.data && panelQuery.data.rows.length > 0
+              ? "：停損300列補算全期中，該列為部分期間數字，非全期結果"
+              : "，尚無數字"}
+          。
+        </p>
+      )}
+      <div className="overflow-x-auto">
+        <table
+          aria-label="全期逐tick回測對照表"
+          className="w-full border-collapse font-mono text-[11px] text-[#d6deeb] sm:text-xs"
+        >
+          <thead className="bg-[#151a23] text-left text-[#7d8aa0]">
+            <tr>
+              <th className="px-1.5 py-1.5 sm:px-2 font-medium">週期</th>
+              <th className="px-1.5 py-1.5 sm:px-2 font-medium">策略</th>
+              <th className="px-1.5 py-1.5 sm:px-2 text-right font-medium">筆數</th>
+              <th className="px-1.5 py-1.5 sm:px-2 text-right font-medium">勝率</th>
+              <th className="px-1.5 py-1.5 sm:px-2 text-right font-medium">損益（點）</th>
+              <th className="px-1.5 py-1.5 sm:px-2 text-right font-medium">最大回撤（點）</th>
+            </tr>
+          </thead>
+          <tbody>
+            {BACKTEST_ROW_DEFS.map((def) => {
+              const row = rowByKey.get(`${def.tf}-${def.variant}-${def.mask}`);
+              const current =
+                def.tf === "1d" &&
+                def.variant === props.variant &&
+                def.mask === currentMask;
+              return (
+                <tr
+                  key={`${def.tf}-${def.variant}-${def.mask}`}
+                  className={current ? "bg-[#1d2a42]" : undefined}
+                >
+                  <td className="px-1.5 py-1 sm:px-2">{def.tfLabel}</td>
+                  <td className="px-1.5 py-1 sm:px-2">
+                    {def.label}
+                    {current ? "（目前選擇）" : ""}
+                    {row?.openEntryPrice != null && (
+                      <span className="text-[#7d8aa0]">
+                        （未平倉 @{row.openEntryPrice.toLocaleString()}）
+                      </span>
+                    )}
+                  </td>
+                  <td className="px-1.5 py-1 text-right sm:px-2">
+                    {row ? row.closed.toLocaleString() : "—"}
+                  </td>
+                  <td className="px-1.5 py-1 text-right sm:px-2">
+                    {row?.winRate != null ? `${row.winRate.toFixed(1)}%` : "—"}
+                  </td>
+                  <td
+                    className="px-1.5 py-1 text-right sm:px-2 font-semibold"
+                    style={{
+                      color:
+                        row && row.netPnl < 0 ? props.downColor : props.upColor,
+                    }}
+                  >
+                    {row ? fmtSigned(row.netPnl) : "—"}
+                  </td>
+                  <td className="px-1.5 py-1 text-right sm:px-2">
+                    {row ? row.maxDrawdown.toLocaleString() : "—"}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {progress?.done && (
+        <p className="px-2 pt-1.5 text-xs text-[#f5c542]">
+          結論：此 MAX/MIN tick 穿越結構只適合日K——5K 四列全數
+          大幅虧損（均線間距太窄、tick 穿越 whipsaw 爆掉），60K
+          策略二同樣大幅虧損，60K 策略一靠 ER 遮罩才有像樣獲利
+          但回撤近萬點，仍不如日K。策略一加 CHOP 明顯變差
+          （損益約剩單 ER 的四分之一、回撤更大），與策略二相反；
+          ER 對策略一近乎中性（筆數減半、點數相近）；策略一＋ER
+          加停損300後損益更高、回撤大幅縮小，是目前各列中損益
+          最高且回撤最小者。
+        </p>
+      )}
+    </div>
+  );
 }
 
 // Strategy performance summary + trade list with its toggle; updates
 // tick-by-tick in backtest replay.
 function StrategyPanel(props: StrategyPanelProps) {
   const summary = props.summary;
+  const [showBacktest, setShowBacktest] = useState(false);
   return (
     <section
       aria-label={props.ariaLabel}
-      className="flex shrink-0 flex-col border-t border-[#232a36] bg-[#0f141d]"
-      style={props.on ? { height: "min(330px, 42dvh)" } : undefined}
+      className={`flex shrink-0 flex-col overflow-hidden border-t border-[#232a36] bg-[#0f141d] ${
+        props.on ? "h-[min(540px,64dvh)] sm:h-[min(330px,42dvh)]" : ""
+      }`}
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
         <span
@@ -523,6 +737,48 @@ function StrategyPanel(props: StrategyPanelProps) {
               ))}
             </span>
           )}
+          {props.variant === 1 && props.maskFilterOn && props.onExitModeChange && (
+            <span
+              role="group"
+              aria-label="出場模式"
+              className="flex overflow-hidden rounded-md border border-[#2a3444]"
+            >
+              {(
+                [
+                  { mode: "original", label: "原出場", aria: "出場模式原出場" },
+                  { mode: "stop300", label: "停損300", aria: "出場模式停損300" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.mode}
+                  type="button"
+                  aria-label={opt.aria}
+                  aria-pressed={(props.exitMode ?? "stop300") === opt.mode}
+                  onClick={() => props.onExitModeChange?.(opt.mode)}
+                  className={`min-h-8 px-2.5 text-sm ${
+                    (props.exitMode ?? "stop300") === opt.mode
+                      ? "bg-[#2a4a7f] font-semibold text-white"
+                      : "bg-[#151a23] text-[#aeb9cc]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </span>
+          )}
+          <button
+            type="button"
+            aria-label="全期逐tick回測對照開關"
+            aria-pressed={showBacktest}
+            onClick={() => setShowBacktest((v) => !v)}
+            className={`min-h-8 rounded-md border border-[#2a3444] px-2.5 text-sm ${
+              showBacktest
+                ? "bg-[#2a4a7f] font-semibold text-white"
+                : "bg-[#151a23] text-[#aeb9cc]"
+            }`}
+          >
+            全期回測對照
+          </button>
           <label className="flex min-h-8 cursor-pointer items-center gap-1.5 text-sm text-[#aeb9cc]">
             <input
               type="checkbox"
@@ -607,7 +863,16 @@ function StrategyPanel(props: StrategyPanelProps) {
             </p>
           )}
           <div className="min-h-0 flex-1 overflow-auto px-1 pb-1">
-            {props.rows.length > 0 ? (
+            {showBacktest ? (
+              <BacktestComparison
+                variant={props.variant}
+                maskFilterOn={props.maskFilterOn ?? false}
+                maskMode={props.maskMode ?? "er"}
+                exitMode={props.exitMode ?? "stop300"}
+                upColor={props.upColor}
+                downColor={props.downColor}
+              />
+            ) : props.rows.length > 0 ? (
               <table className="w-full min-w-[720px] border-collapse font-mono text-xs text-[#d6deeb]">
                 <thead className="sticky top-0 bg-[#151a23] text-left text-[#7d8aa0]">
                   <tr>
@@ -646,7 +911,12 @@ function StrategyPanel(props: StrategyPanelProps) {
                                   ? trade.entryOverlap.toFixed(2)
                                   : "—"
                               }）`
-                            : `做多 · ER遮罩（前日ER20 ${
+                            : `做多 · ER遮罩${
+                                props.variant === 1 &&
+                                (props.exitMode ?? "stop300") === "stop300"
+                                  ? "＋停損300"
+                                  : ""
+                              }（前日ER20 ${
                                 trade.entryEr !== null
                                   ? trade.entryEr.toFixed(3)
                                   : "—"
@@ -662,6 +932,7 @@ function StrategyPanel(props: StrategyPanelProps) {
                       exitPrice={isOpen ? props.currentPrice : trade.exitPrice}
                       exitThreshold={trade.exitThreshold}
                       exitThresholdLabel={props.exitThresholdLabel}
+                      exitReason={trade.exitReason}
                       holding={fmtHolding(
                         (trade.exitTs ?? props.nowTs ?? trade.entryTs) -
                           trade.entryTs,
@@ -791,11 +1062,14 @@ export function App() {
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(100);
 
-  // Strategy: 策略一 TICK > MAX(MA5,MA10,MA20) buy 1, TICK < MIN(...)
-  // close; 策略二 is crossing-triggered (previous TICK < MIN and this
-  // TICK > MIN buys, downward cross of MAX closes). Default 策略一.
-  // Uses the current timeframe's MA, default on, independent of the MA
-  // indicator display toggles. Backtest trades accumulate tick-by-tick;
+  // Strategy: fixed MAX/MIN thresholds from the last 4/9/19 completed
+  // closes of the current timeframe, known before the bucket starts.
+  // 策略一 state-triggered (TICK > MAX buy 1, TICK < MIN close);
+  // 策略二 crossing-triggered (previous TICK < MIN and this TICK >
+  // MIN buys, downward cross of MAX closes; both ticks compared to
+  // the same fixed threshold). Default 策略一, default on,
+  // independent of the MA indicator display toggles. Backtest trades
+  // accumulate tick-by-tick;
   // live DAILY trades are the server-side tick-by-tick precompute
   // (getStrategyTickTrades — 站上/跌破以 TICK 判定，never bar closes);
   // live intraday timeframes still simulate from loaded bar closes and
@@ -819,12 +1093,23 @@ export function App() {
   const comboActive =
     maskFilterOn && strategyVariant === 2 && maskMode === "combo";
   const effectiveMaskMode: MaskMode = strategyVariant === 2 ? maskMode : "er";
+  // Exit mode for 策略一+ER: "stop300" (default) exits on the first
+  // holding tick <= entry - 300, whichever of the stop and tick < MIN
+  // comes first, then the state trigger may re-enter (tick > MAX
+  // with the ER gate open); "original" exits only on tick < MIN.
+  const [exitMode, setExitMode] = useState<ExitMode>("stop300");
+  const stopActive =
+    maskFilterOn && strategyVariant === 1 && exitMode === "stop300";
   const [btTrades, setBtTrades] = useState<Trade[]>([]);
   const [strategyComputing, setStrategyComputing] = useState(false);
   const [strategyProgress, setStrategyProgress] = useState<string | null>(null);
   const [strategyError, setStrategyError] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
+  // Result of a manual 更新資料 press, shown right under the toolbar:
+  // without it a press that finds no new Drive file (or fails) looks
+  // exactly like a dead button.
+  const [importMsg, setImportMsg] = useState<{ ok: boolean; text: string } | null>(null);
   // Live daily tick-precompute: trades + progress for the selected
   // variant/ER-mask combination. The precompute runs entirely server-side
   // (post-submit + interval schedule, all four combinations at once)
@@ -832,11 +1117,23 @@ export function App() {
   // drives it. While it is still catching up, poll progress so the
   // panel fills in as the server advances.
   const tickTradesQuery = useQuery({
-    queryKey: ["strategyTickTrades", strategyVariant, maskFilterOn, comboActive],
+    queryKey: [
+      "strategyTickTrades",
+      strategyVariant,
+      maskFilterOn,
+      comboActive,
+      stopActive,
+    ],
     queryFn: () =>
       api.getStrategyTickTrades({
         variant: strategyVariant,
-        mask: !maskFilterOn ? "none" : comboActive ? "combo" : "er",
+        mask: !maskFilterOn
+          ? "none"
+          : comboActive
+            ? "combo"
+            : stopActive
+              ? "er-stop300"
+              : "er",
       }),
     enabled: mode === "live" && tf === "1d" && strategyOn,
     refetchInterval: (query) =>
@@ -856,6 +1153,11 @@ export function App() {
   const loadingOlderRef = useRef(false);
   const loadingNewerRef = useRef(false);
   const importLoopRef = useRef(false);
+  // Set by a manual 更新資料 press while an automatic loop is already
+  // running: the loop upgrades itself to manual (skips the backtest
+  // pause, rescans the Drive catalog, reports a result) instead of the
+  // press being swallowed by a disabled button.
+  const manualImportRef = useRef(false);
   const datesTouchedRef = useRef(false);
   // Backtest refs (playback loop reads these, not stale state).
   const btDaysRef = useRef<string[]>([]);
@@ -872,6 +1174,7 @@ export function App() {
   const strategyVariantRef = useRef<StrategyVariant>(1);
   const maskFilterOnRef = useRef(true);
   const maskModeRef = useRef<MaskMode>("er");
+  const exitModeRef = useRef<ExitMode>("stop300");
   const strategyStateRef = useRef<StrategyState | null>(null);
   const maskedStateRef = useRef<ErMaskedStrategyState | null>(null);
   const dailyMaskBarsRef = useRef<Bar[]>([]);
@@ -1025,6 +1328,7 @@ export function App() {
         makePrevDayGateLookup(dailyMaskBars),
         strategyVariant,
         effectiveMaskMode,
+        stopActive ? STOP_LOSS_POINTS : null,
       );
     }
     return simulateBars(revealedBars, strategyVariant);
@@ -1035,6 +1339,7 @@ export function App() {
     strategyVariant,
     maskFilterOn,
     effectiveMaskMode,
+    stopActive,
     dailyMaskBars,
     revealedBars,
     tickTradesQuery.data,
@@ -1079,7 +1384,7 @@ export function App() {
       if (!btApplied) return "計算範圍：回測尚未套用日期範圍";
       return `計算範圍：回測 ${fmtDay(btApplied.from)} ～ ${fmtDay(btApplied.to)} · 目前 tick ${
         btTickInfo ? fmtTickTime(btTickInfo.ts, btTickInfo.date) : "—"
-      }（回測模式 · 逐 TICK 判定：站上／跌破以每一筆 TICK 判定）`;
+      }（回測模式 · 真實逐 TICK 判定：固定門檻，站上／跌破以每一筆 TICK 判定）`;
     }
     const first = revealedBars[0];
     const last = revealedBars[revealedBars.length - 1];
@@ -1087,7 +1392,7 @@ export function App() {
     if (tf === "1d") {
       // Progress is for the selected combination (the combo mask
       // catches up over history on its own schedule).
-      const comboPrefix = comboActive ? "組合遮罩" : "";
+      const comboPrefix = comboActive ? "組合遮罩" : stopActive ? "停損300" : "";
       const progress = tickProgress
         ? tickProgress.done
           ? `${comboPrefix}逐tick預算完成（${tickProgress.totalDays.toLocaleString()} 個交易日）`
@@ -1099,11 +1404,11 @@ export function App() {
         : "逐tick預算載入中…";
       return `計算範圍：${
         tickProgress?.firstDay ? fmtDay(tickProgress.firstDay) : "—"
-      } ～ ${fmtDay(last.day)}（一般模式日K · 逐 TICK 判定：站上／跌破以每一筆 TICK 判定，非收盤價；${progress}）`;
+      } ～ ${fmtDay(last.day)}（一般模式日K · 真實逐 TICK 判定：固定門檻（前4/9/19日收盤均值最大/最小），站上／跌破以每一筆 TICK 判定，非收盤價；${progress}）`;
     }
     const tfLabel = tf === "60m" ? "60分K" : tf === "5m" ? "5分K" : "1分K";
     return `計算範圍：${fmtBarDateTime(first, tf)} ～ ${fmtBarDateTime(last, tf)}（目前載入的 ${revealedBars.length.toLocaleString()} 根K棒；一般模式${tfLabel} · 收盤模擬：站上／跌破以${tfLabel}收盤價判定，非盤中 TICK，逐 TICK 判定請用日K或回測模式）`;
-  }, [mode, btApplied, btTickInfo, revealedBars, tf, tickProgress, comboActive]);
+  }, [mode, btApplied, btTickInfo, revealedBars, tf, tickProgress, comboActive, stopActive]);
   const tradeMarkers = useMemo<TradeMarker[]>(() => {
     if (!strategyOn) return [];
     const markers: TradeMarker[] = [];
@@ -1135,13 +1440,13 @@ export function App() {
         ? [
             {
               id: "s1",
-              label: `${strategyVariant === 2 ? "策略二" : "策略一"}${comboActive ? "＋組合遮罩" : maskFilterOn ? "＋ER遮罩" : ""}${tickPartial ? "（部分預算）" : ""}`,
+              label: `${strategyVariant === 2 ? "策略二" : "策略一"}${comboActive ? "＋組合遮罩" : stopActive ? "＋ER遮罩＋停損300" : maskFilterOn ? "＋ER遮罩" : ""}${tickPartial ? "（部分預算）" : ""}`,
               color: STRATEGY_COLOR,
               trades: displayTrades,
             },
           ]
         : [],
-    [displayTrades, strategyOn, strategyVariant, maskFilterOn, comboActive, tickPartial],
+    [displayTrades, strategyOn, strategyVariant, maskFilterOn, comboActive, stopActive, tickPartial],
   );
   const tradeRows = useMemo(
     () => makeTradeRows(displayTrades, strategyPrice),
@@ -1347,6 +1652,11 @@ export function App() {
         // Combo gate is 策略二-only; 策略一 always single-ER.
         const maskModeForVariant: MaskMode =
           variant === 2 ? maskModeRef.current : "er";
+        // 停損300 applies to 策略一+ER only.
+        const stopLossPoints =
+          useMask && variant === 1 && exitModeRef.current === "stop300"
+            ? STOP_LOSS_POINTS
+            : null;
         let masked: ErMaskedStrategyState | null = null;
         let plain: StrategyState | null = null;
         const initStates = (seed: number[]) => {
@@ -1356,6 +1666,7 @@ export function App() {
                 makePrevDayGateLookup(dailyMaskBarsRef.current),
                 variant,
                 maskModeForVariant,
+                stopLossPoints,
               )
             : null;
           plain = useMask ? null : createStrategyState(seed);
@@ -1801,6 +2112,24 @@ export function App() {
     void loadLive(tfRef.current);
   }, [coverage?.maxDay, loadLive]);
 
+  // A newer trading day appearing in coverage (daily schedule import, or
+  // another tab) must reach the chart too: status polling alone only
+  // updates the header text, leaving stale bars on screen. Reload when
+  // the view sits at the latest edge; never yank a user who panned into
+  // history, and let the import loop handle its own reload.
+  const prevMaxDayRef = useRef<string | null>(null);
+  useEffect(() => {
+    const maxDay = coverage?.maxDay ?? null;
+    const prev = prevMaxDayRef.current;
+    if (maxDay) prevMaxDayRef.current = maxDay;
+    if (!maxDay || !prev || maxDay <= prev) return;
+    if (!initialLoadRef.current || importLoopRef.current) return;
+    if (modeRef.current !== "live") return;
+    if (viewRef.current.right < barsRef.current.length - 6) return;
+    void loadLive(tfRef.current);
+    void queryClient.invalidateQueries({ queryKey: ["strategyTickTrades"] });
+  }, [coverage?.maxDay, loadLive, queryClient]);
+
   // Daily-fractal mask data (shared by both mask toggles): fetch the
   // full daily history (getBars pages of 3,000, newest first); mask
   // segments are computed from these bars (full merged sequence live,
@@ -1868,19 +2197,52 @@ export function App() {
 
   // --- import continuation --------------------------------------------------
   const runImportLoop = useCallback(
-    async (refreshCatalogFirst: boolean) => {
-      if (importLoopRef.current) return;
+    async (refreshCatalogFirst: boolean, manual = false) => {
+      if (importLoopRef.current) {
+        // A manual press while a loop is already running upgrades that
+        // loop to manual (see manualImportRef) instead of being
+        // swallowed — the button is never disabled for this reason.
+        if (manual) {
+          manualImportRef.current = true;
+          setImportMsg({ ok: true, text: "正在檢查 Drive 是否有新交易日…" });
+        }
+        return;
+      }
       importLoopRef.current = true;
       setImporting(true);
       setImportError(null);
+      if (manual) setImportMsg({ ok: true, text: "正在檢查 Drive 是否有新交易日…" });
+      const beforeMaxDay =
+        queryClient.getQueryData<Status>(["status"])?.coverage.maxDay ?? null;
       let refresh = refreshCatalogFirst;
+      let manualEffective = manual;
+      let importedTotal = 0;
+      // Only failures newer than the current latest day count toward
+      // the manual result: incremental import only fetches new days
+      // (pending, plus failed newer than the latest imported day);
+      // known permanently-damaged old files (e.g. 2026-11-23) are
+      // never re-fetched automatically.
+      let failedTotal = 0;
+      let lastStatus: Status | null = null;
+      // Consume a manual press that arrived while this loop was running:
+      // from here on it behaves as a manual update (catalog rescan,
+      // no backtest pause, result message at the end).
+      const adoptManualPress = () => {
+        if (!manualImportRef.current) return;
+        manualImportRef.current = false;
+        manualEffective = true;
+        refresh = true;
+      };
       try {
         for (;;) {
-          // Pause backfill while tick replay is on screen: Drive bandwidth
-          // is shared, and replay day loads must stay responsive. Resumes
-          // automatically back in live mode.
-          while (modeRef.current === "backtest") {
-            await new Promise((r) => setTimeout(r, 2000));
+          adoptManualPress();
+          // Pause automatic backfill while tick replay is on screen:
+          // Drive bandwidth is shared, and replay day loads must stay
+          // responsive. A manual press runs anyway (user-initiated, and
+          // the server yields to an in-progress replay day fetch).
+          while (!manualEffective && modeRef.current === "backtest") {
+            await new Promise((r) => setTimeout(r, 500));
+            adoptManualPress();
           }
           const res = await api.importData({
             budgetMs: 20000,
@@ -1888,17 +2250,75 @@ export function App() {
             refreshCatalog: refresh,
           });
           refresh = false;
+          importedTotal += res.imported;
+          failedTotal += res.failedDates.filter(
+            (d) => beforeMaxDay === null || d > beforeMaxDay,
+          ).length;
+          lastStatus = res.status;
           queryClient.setQueryData(["status"], res.status);
           if (!initialLoadRef.current && res.status.coverage.maxDay) {
             initialLoadRef.current = true;
             void loadLive(tfRef.current);
           }
+          // A manual press during this iteration queues a catalog
+          // rescan; don't break before honoring it.
+          adoptManualPress();
           const pending = res.status.catalog.pending;
-          if (pending === 0) break;
-          if (res.processed === 0) break;
+          if (pending === 0 && !refresh) break;
+          if (res.processed === 0 && !refresh) break;
+        }
+        // New trading day(s) landed: the bars on screen are stale until
+        // reloaded (status/coverage alone does not redraw the chart).
+        // Reload when the view sits at the latest edge; if the user has
+        // panned into history, leave their place and say so instead.
+        const afterMaxDay = lastStatus?.coverage.maxDay ?? null;
+        const gainedNewDay =
+          afterMaxDay !== null && (beforeMaxDay === null || afterMaxDay > beforeMaxDay);
+        let reloaded = false;
+        if (gainedNewDay && modeRef.current === "live" && initialLoadRef.current) {
+          const atLatestEdge =
+            viewRef.current.right >= barsRef.current.length - 6;
+          if (atLatestEdge) {
+            void loadLive(tfRef.current);
+            reloaded = true;
+          }
+        }
+        if (gainedNewDay) {
+          void queryClient.invalidateQueries({ queryKey: ["strategyTickTrades"] });
+        }
+        if (manualEffective) {
+          const through = afterMaxDay ? fmtDay(afterMaxDay) : "—";
+          if (failedTotal > 0) {
+            setImportMsg({
+              ok: false,
+              text: `更新完成，但 ${failedTotal} 天下載失敗（稍後會自動重試）· 資料至 ${through}`,
+            });
+          } else if (importedTotal > 0) {
+            setImportMsg({
+              ok: true,
+              text: gainedNewDay
+                ? `已更新：匯入 ${importedTotal} 個交易日，資料至 ${through}${
+                    reloaded
+                      ? ""
+                      : modeRef.current === "backtest"
+                        ? "（切回看盤模式查看新K棒）"
+                        : "（按「最新」查看新K棒）"
+                  }`
+                : `已更新：補齊 ${importedTotal} 個交易日，資料至 ${through}`,
+            });
+          } else {
+            setImportMsg({
+              ok: true,
+              text: `已檢查 Drive：尚無新交易日，資料至 ${through}（已是最新）`,
+            });
+          }
         }
       } catch (err) {
-        setImportError(err instanceof Error ? err.message : "匯入失敗");
+        const message = err instanceof Error ? err.message : "匯入失敗";
+        if (manualEffective || manualImportRef.current) {
+          manualImportRef.current = false;
+          setImportMsg({ ok: false, text: `更新失敗：${message}` });
+        } else setImportError(message);
       } finally {
         importLoopRef.current = false;
         setImporting(false);
@@ -2005,6 +2425,22 @@ export function App() {
     if (mode === maskModeRef.current) return;
     setMaskMode(mode);
     maskModeRef.current = mode;
+    if (
+      strategyOnRef.current &&
+      modeRef.current === "backtest" &&
+      btTickIdxRef.current >= 0 &&
+      btDaysRef.current.length > 0
+    ) {
+      void recomputeStrategy(btDayIdxRef.current, btTickIdxRef.current, tfRef.current);
+    }
+  };
+
+  // The exit-mode selector （原出場 / 停損300， 策略一+ER only): same
+  // rebuild contract as the mask-mode selector.
+  const changeExitMode = (mode: ExitMode) => {
+    if (mode === exitModeRef.current) return;
+    setExitMode(mode);
+    exitModeRef.current = mode;
     if (
       strategyOnRef.current &&
       modeRef.current === "backtest" &&
@@ -2261,14 +2697,34 @@ export function App() {
           </button>
           <button
             type="button"
-            onClick={() => void runImportLoop(true)}
-            disabled={importing}
-            className="min-h-9 rounded-md border border-[#2a3444] bg-[#151a23] px-2 text-sm text-[#aeb9cc] disabled:opacity-50"
+            onClick={() => void runImportLoop(true, true)}
+            aria-label="更新資料"
+            className={`min-h-9 rounded-md border border-[#2a3444] bg-[#151a23] px-2 text-sm text-[#aeb9cc] ${importing ? "opacity-60" : ""}`}
           >
-            更新資料
+            {importing ? "更新中…" : "更新資料"}
           </button>
         </div>
       </div>
+
+      {importMsg && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`flex items-center gap-2 border-b border-[#232a36] bg-[#10151e] px-3 py-1.5 text-sm ${
+            importMsg.ok ? "text-[#aeb9cc]" : "text-[#ff8a94]"
+          }`}
+        >
+          <span>{importMsg.text}</span>
+          <button
+            type="button"
+            aria-label="關閉更新訊息"
+            onClick={() => setImportMsg(null)}
+            className="ml-auto min-h-8 min-w-8 rounded border border-[#2a3444] px-1 text-[#7d8aa0]"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {showIndicators && (
         <div className="flex flex-wrap gap-x-4 gap-y-1 border-b border-[#232a36] bg-[#10151e] px-3 py-2">
@@ -2772,6 +3228,8 @@ export function App() {
         title={
           comboActive
             ? "策略二＋組合遮罩：前一交易日 ER20>0.2 且 CHOP14<50 且重疊率<0.6 才進場 · 只做多"
+            : stopActive
+              ? "策略一＋ER遮罩＋停損300：前一交易日日K ER20>0.2 才進場 · 持倉跌破進場價−300 或 MIN 先到先出 · 只做多"
             : maskFilterOn
               ? `${strategyVariant === 2 ? "策略二" : "策略一"}＋ER遮罩：前一交易日日K ER20>0.2 才進場 · 只做多`
             : mode === "live" && tf !== "1d"
@@ -2779,32 +3237,32 @@ export function App() {
                 // below are judged close-to-close, never by ticks.
                 // Live daily and backtest are tick-judged.
                 strategyVariant === 2
-                ? "策略二（收盤模擬）：前一根收盤 < MIN(MA5,MA10,MA20) 且當根收盤 > MIN 買入 · 收盤向下穿越 MAX(MA5,MA10,MA20) 平倉"
-                : "策略一（收盤模擬）：收盤價 > MAX(MA5,MA10,MA20) 買入 · 收盤價 < MIN(MA5,MA10,MA20) 平倉"
+                ? "策略二（收盤模擬）：前一根收盤 < 固定MIN門檻 且當根收盤 > MIN 買入 · 收盤向下穿越固定MAX門檻平倉"
+                : "策略一（收盤模擬）：收盤價 > 固定MAX門檻買入 · 收盤價 < 固定MIN門檻平倉"
               : strategyVariant === 2
-                ? "策略二：前一 TICK < MIN(MA5,MA10,MA20) 且當 TICK > MIN 買入 · 向下穿越 MAX(MA5,MA10,MA20) 平倉"
-                : "策略一：TICK > MAX(MA5,MA10,MA20) 買入 · TICK < MIN(MA5,MA10,MA20) 平倉"
+                ? "策略二：前一 TICK < 固定MIN門檻 且當 TICK > MIN 買入 · 向下穿越固定MAX門檻平倉"
+                : "策略一：TICK > 固定MAX門檻買入 · TICK < 固定MIN門檻平倉"
         }
         subtitle={`${
           liveDailyTick
-            ? "一般模式日K · 逐 TICK 判定（預算交易清單，站上／跌破以每一筆 TICK 判定）"
+            ? "一般模式日K · 真實逐 TICK 判定（預算交易清單，固定門檻，站上／跌破以每一筆 TICK 判定）"
             : mode === "live"
               ? "一般模式 · 收盤模擬（站上／跌破以收盤價判定，非 TICK）"
-              : "回測模式 · 逐 TICK 判定（站上／跌破以每一筆 TICK 判定）"
+              : "回測模式 · 真實逐 TICK 判定（固定門檻，站上／跌破以每一筆 TICK 判定）"
         } · ${
           comboActive
-            ? `組合遮罩（離線口徑）：進場日用之前已完成日K ER20>0.2、CHOP14<50、重疊率<0.6（最近5根各自與前一根重疊/自身高低幅平均，與圖上重疊K棒顯示口徑不同）三者同時成立才允許進場 · 進場後照原規則出場，門檻失效不平倉 · 只做多 · 1 口 · 目前週期 MA${
+            ? `組合遮罩（進場門檻定義）：進場日用之前已完成日K ER20>0.2、CHOP14<50、重疊率<0.6（最近5根各自與前一根重疊/自身高低幅平均，與圖上重疊K棒顯示口徑不同）三者同時成立才允許進場 · 進場後照原規則出場，門檻失效不平倉 · 只做多 · 1 口 · 目前週期固定門檻${
                 gateNow
-                  ? ` · 目前門檻（離線口徑）前日 ER20 ${gateNow.er !== null ? gateNow.er.toFixed(3) : "—"} / CHOP ${gateNow.chop !== null ? gateNow.chop.toFixed(1) : "—"} / 重疊 ${gateNow.overlap !== null ? gateNow.overlap.toFixed(2) : "—"}（${gateIsOpen(gateNow, "combo") ? "三者成立可進場" : "未全成立不進場"}）`
+                  ? ` · 目前門檻前日 ER20 ${gateNow.er !== null ? gateNow.er.toFixed(3) : "—"} / CHOP ${gateNow.chop !== null ? gateNow.chop.toFixed(1) : "—"} / 重疊 ${gateNow.overlap !== null ? gateNow.overlap.toFixed(2) : "—"}（${gateIsOpen(gateNow, "combo") ? "三者成立可進場" : "未全成立不進場"}）`
                   : ""
               }`
             : maskFilterOn
-              ? `ER遮罩：進場日用前一交易日日K ER20（已確認收盤），>0.2 才允許進場 · 進場後照原規則出場，ER跌回≤0.2不平倉 · 只做多 · 1 口 · 目前週期 MA${
+              ? `ER遮罩：進場日用前一交易日日K ER20（已確認收盤），>0.2 才允許進場 · ${stopActive ? "停損300：持倉 tick≤進場價−300 即停損出場、與 tick<MIN 先到先出，出場後 tick>MAX 且 ER 成立可再進場" : "進場後照原規則出場"}，ER跌回≤0.2不平倉 · 只做多 · 1 口 · 目前週期固定門檻${
                   erGateNow !== null
                     ? ` · 目前門檻前日ER20 ${erGateNow.toFixed(3)}（${erGateNow > 0.2 ? ">0.2 可進場" : "≤0.2 不進場"}）`
                     : ""
                 }`
-              : "只做多 · 1 口 · 目前週期 MA"
+              : "只做多 · 1 口 · 目前週期固定門檻"
         }`}
         color={STRATEGY_COLOR}
         toggleLabel={strategyVariant === 2 ? "策略二開關" : "策略一開關"}
@@ -2816,6 +3274,8 @@ export function App() {
         onMaskFilterToggle={toggleMaskFilter}
         maskMode={maskMode}
         onMaskModeChange={changeMaskMode}
+        exitMode={exitMode}
+        onExitModeChange={changeExitMode}
         partial={tickPartial}
         summary={strategySummary}
         rows={tradeRows}
@@ -2847,22 +3307,22 @@ export function App() {
         note={
           comboActive
             ? liveDailyTick
-              ? "一般模式日K為逐 TICK 判定（伺服器預算交易清單）：站上／跌破以每一筆 TICK 為準，不是收盤價。組合遮罩：只做多，進場當日的前一交易日日K ER20>0.2、CHOP14<50、重疊率<0.6 三者同時成立才允許買入（門檻用進場日之前已完成日K的離線定義：ER20=|close[-1]-close[-21]|/近20日收盤差絕對值和、CHOP14 的 TR 用前收盤、重疊率=最近5根已完成日K各自與前一根重疊長度/自身高低幅的平均；圖上 CHOP/重疊K棒指標為顯示口徑，數值可能不同）（前一 TICK < MIN 且當 TICK > MIN 向上穿越買入）；進場後照原規則出場（向下穿越 MAX 平倉），門檻失效不強制平倉，也不放空。注意：此組合是多重比較後挑出的最佳組合，有過度擬合風險，歷史績效不代表未來；預設仍為單ER遮罩。"
+              ? "一般模式日K為逐 TICK 判定（伺服器預算交易清單）：站上／跌破以每一筆 TICK 為準，不是收盤價；MAX/MIN門檻用進場日之前已完成日K收盤（收盤=當日近月最後一筆TICK價）前4/9/19日均值的最大/最小，開盤前固定，穿越判定前一TICK與當TICK跟同一門檻比。組合遮罩：只做多，進場當日的前一交易日日K ER20>0.2、CHOP14<50、重疊率<0.6 三者同時成立才允許買入（門檻用進場日之前已完成日K定義：ER20=|close[-1]-close[-21]|/近20日收盤差絕對值和、CHOP14 的 TR 用前收盤、重疊率=最近5根已完成日K各自與前一根重疊長度/自身高低幅的平均；圖上 CHOP/重疊K棒指標為顯示口徑，數值可能不同）（前一 TICK < MIN 且當 TICK > MIN 向上穿越買入）；進場後照原規則出場（向下穿越 MAX 平倉），門檻失效不強制平倉，也不放空。注意：此組合是多重比較後挑出的最佳組合，有過度擬合風險，歷史績效不代表未來；預設仍為單ER遮罩。"
               : mode === "live"
-                ? "一般模式分K為收盤模擬：站上／跌破只看K棒收盤價，盤中 TICK 站上不算，逐 TICK 判定請用日K或回測模式。組合遮罩：只做多，進場日的前一交易日日K ER20>0.2、CHOP14<50、重疊率<0.6 三者同時成立才允許買入（門檻用進場日之前已完成日K的離線定義：ER20=|close[-1]-close[-21]|/近20日收盤差絕對值和、CHOP14 的 TR 用前收盤、重疊率=最近5根已完成日K各自與前一根重疊長度/自身高低幅的平均；圖上 CHOP/重疊K棒指標為顯示口徑，數值可能不同）（前一根收盤 < MIN 且當根收盤 > MIN 買入）；進場後照原規則出場（收盤向下穿越 MAX 平倉），門檻失效不強制平倉，也不放空。注意：此組合是多重比較後挑出的最佳組合，有過度擬合風險，歷史績效不代表未來；預設仍為單ER遮罩。"
-                : "回測模式逐 TICK 判定：站上／跌破以每一筆 TICK 為準，不是收盤價。組合遮罩：只做多，進場日的前一交易日日K ER20>0.2、CHOP14<50、重疊率<0.6 三者同時成立才允許進場（門檻用進場日之前已完成日K的離線定義：重疊率=最近5根各自與前一根重疊長度/自身高低幅平均，與圖上重疊K棒顯示口徑不同；只用已確認日K，不偷看當日）；進場後照原規則出場，門檻失效不強制平倉，也不放空。不顯示未來交易。注意：此組合是多重比較後挑出的最佳組合，有過度擬合風險，歷史績效不代表未來；預設仍為單ER遮罩。"
+                ? "一般模式分K為收盤模擬：站上／跌破只看K棒收盤價，盤中 TICK 站上不算，逐 TICK 判定請用日K或回測模式。組合遮罩：只做多，進場日的前一交易日日K ER20>0.2、CHOP14<50、重疊率<0.6 三者同時成立才允許買入（門檻用進場日之前已完成日K定義：ER20=|close[-1]-close[-21]|/近20日收盤差絕對值和、CHOP14 的 TR 用前收盤、重疊率=最近5根已完成日K各自與前一根重疊長度/自身高低幅的平均；圖上 CHOP/重疊K棒指標為顯示口徑，數值可能不同）（前一根收盤 < MIN 且當根收盤 > MIN 買入）；進場後照原規則出場（收盤向下穿越 MAX 平倉），門檻失效不強制平倉，也不放空。注意：此組合是多重比較後挑出的最佳組合，有過度擬合風險，歷史績效不代表未來；預設仍為單ER遮罩。"
+                : "回測模式逐 TICK 判定：站上／跌破以每一筆 TICK 為準，不是收盤價；MAX/MIN門檻用進場日之前已完成日K收盤（收盤=當日近月最後一筆TICK價）前4/9/19日均值的最大/最小，開盤前固定，穿越判定前一TICK與當TICK跟同一門檻比。組合遮罩：只做多，進場日的前一交易日日K ER20>0.2、CHOP14<50、重疊率<0.6 三者同時成立才允許進場（門檻用進場日之前已完成日K定義：重疊率=最近5根各自與前一根重疊長度/自身高低幅平均，與圖上重疊K棒顯示口徑不同；只用已確認日K，不偷看當日）；進場後照原規則出場，門檻失效不強制平倉，也不放空。不顯示未來交易。注意：此組合是多重比較後挑出的最佳組合，有過度擬合風險，歷史績效不代表未來；預設仍為單ER遮罩。"
             : maskFilterOn
               ? liveDailyTick
               ? strategyVariant === 2
-                ? "一般模式日K為逐 TICK 判定（伺服器預算交易清單）：站上／跌破以每一筆 TICK 為準，不是收盤價。ER遮罩：只做多，進場當日的前一交易日日K ER20>0.2 才允許買入（前一 TICK < MIN 且當 TICK > MIN 向上穿越買入）；進場後照原規則出場（向下穿越 MAX 平倉），ER跌回≤0.2不強制平倉，也不放空。"
-                : "一般模式日K為逐 TICK 判定（伺服器預算交易清單）：站上／跌破以每一筆 TICK 為準，不是收盤價。ER遮罩：只做多，進場當日的前一交易日日K ER20>0.2 才允許買入（TICK > MAX 買入）；進場後照原規則出場（TICK < MIN 平倉），ER跌回≤0.2不強制平倉，也不放空。"
+                ? "一般模式日K為逐 TICK 判定（伺服器預算交易清單）：站上／跌破以每一筆 TICK 為準，不是收盤價；MAX/MIN門檻用進場日之前已完成日K收盤（收盤=當日近月最後一筆TICK價）前4/9/19日均值的最大/最小，開盤前固定，穿越判定前一TICK與當TICK跟同一門檻比。ER遮罩：只做多，進場當日的前一交易日日K ER20>0.2 才允許買入（前一 TICK < MIN 且當 TICK > MIN 向上穿越買入）；進場後照原規則出場（向下穿越 MAX 平倉），ER跌回≤0.2不強制平倉，也不放空。"
+                : `一般模式日K為逐 TICK 判定（伺服器預算交易清單）：站上／跌破以每一筆 TICK 為準，不是收盤價；MAX/MIN門檻用進場日之前已完成日K收盤（收盤=當日近月最後一筆TICK價）前4/9/19日均值的最大/最小，開盤前固定，穿越判定前一TICK與當TICK跟同一門檻比。ER遮罩：只做多，進場當日的前一交易日日K ER20>0.2 才允許買入（TICK > MAX 買入）；${stopActive ? "停損300：持倉 TICK≤進場價−300 即停損出場、與 TICK < MIN 先到先出（清單標停損300與停損價），出場後 TICK>MAX 且 ER 成立可再進場（出場當筆不重進）；" : "進場後照原規則出場（TICK < MIN 平倉）；"}ER跌回≤0.2不強制平倉，也不放空。`
               : mode === "live"
                 ? strategyVariant === 2
                   ? "一般模式分K為收盤模擬：站上／跌破只看K棒收盤價，盤中 TICK 站上不算，逐 TICK 判定請用日K或回測模式。ER遮罩：只做多，進場日的前一交易日日K ER20>0.2 才允許買入（前一根收盤 < MIN 且當根收盤 > MIN 買入）；進場後照原規則出場（收盤向下穿越 MAX 平倉），ER跌回≤0.2不強制平倉，也不放空。"
-                  : "一般模式分K為收盤模擬：站上／跌破只看K棒收盤價，盤中 TICK 站上不算，逐 TICK 判定請用日K或回測模式。ER遮罩：只做多，進場日的前一交易日日K ER20>0.2 才允許買入（收盤價 > MAX 買入）；進場後照原規則出場（收盤價 < MIN 平倉），ER跌回≤0.2不強制平倉，也不放空。"
-                : "回測模式逐 TICK 判定：站上／跌破以每一筆 TICK 為準，不是收盤價。ER遮罩：只做多，進場日的前一交易日日K ER20>0.2 才允許進場（ER只用已確認日K收盤，不偷看當日）；進場後照原規則出場，ER跌回≤0.2不強制平倉，也不放空。不顯示未來交易。"
+                  : `一般模式分K為收盤模擬：站上／跌破只看K棒收盤價，盤中 TICK 站上不算，逐 TICK 判定請用日K或回測模式。ER遮罩：只做多，進場日的前一交易日日K ER20>0.2 才允許買入（收盤價 > MAX 買入）；${stopActive ? "停損300（收盤模擬）：收盤價≤進場價−300 即停損出場、與收盤價 < MIN 先到先出，出場後收盤價>MAX 且 ER 成立可再進場；" : "進場後照原規則出場（收盤價 < MIN 平倉）；"}ER跌回≤0.2不強制平倉，也不放空。`
+                : `回測模式逐 TICK 判定：站上／跌破以每一筆 TICK 為準，不是收盤價；MAX/MIN門檻用進場日之前已完成日K收盤（收盤=當日近月最後一筆TICK價）前4/9/19日均值的最大/最小，開盤前固定，穿越判定前一TICK與當TICK跟同一門檻比。ER遮罩：只做多，進場日的前一交易日日K ER20>0.2 才允許進場（ER只用已確認日K收盤，不偷看當日）；${stopActive ? "停損300：持倉 TICK≤進場價−300 即停損出場、與 TICK < MIN 先到先出，出場後 TICK>MAX 且 ER 成立可再進場；" : "進場後照原規則出場；"}ER跌回≤0.2不強制平倉，也不放空。不顯示未來交易。`
             : liveDailyTick
-              ? "一般模式日K為逐 TICK 判定（伺服器預算交易清單）：站上／跌破以每一筆 TICK 為準，不是收盤價。"
+              ? "一般模式日K為逐 TICK 判定（伺服器預算交易清單）：站上／跌破以每一筆 TICK 為準，不是收盤價；MAX/MIN門檻用進場日之前已完成日K收盤（收盤=當日近月最後一筆TICK價）前4/9/19日均值的最大/最小，開盤前固定，穿越判定前一TICK與當TICK跟同一門檻比。"
               : mode === "live"
                 ? "一般模式分K為收盤模擬：站上／跌破只看K棒收盤價，盤中 TICK 站上不算，逐 TICK 判定請用日K或回測模式。"
                 : "回測模式逐 TICK 判定：站上／跌破以每一筆 TICK 為準，不是收盤價；交易即時出現，不顯示未來交易。"
@@ -2870,7 +3330,7 @@ export function App() {
         emptyText={
           liveDailyTick
             ? tickProgress && !tickProgress.done
-              ? `${comboActive ? "組合遮罩" : ""}逐tick預算中（已算至 ${
+              ? `${comboActive ? "組合遮罩" : stopActive ? "停損300" : ""}逐tick預算中（已算至 ${
                   tickProgress.computedThroughDay
                     ? fmtDay(tickProgress.computedThroughDay)
                     : "—"
@@ -2882,14 +3342,14 @@ export function App() {
                 : "尚無交易：遮罩日K資料尚未載入。"
               : mode === "backtest"
               ? comboActive
-                ? "尚無交易：等待前一交易日 ER20>0.2、CHOP14<50、重疊率<0.6 三者成立的日子 TICK 向上穿越 MIN(MA5,MA10,MA20)（任一門檻不成立不進場，MA 暖身不足時不交易）。"
+                ? "尚無交易：等待前一交易日 ER20>0.2、CHOP14<50、重疊率<0.6 三者成立的日子 TICK 向上穿越固定MIN門檻（任一門檻不成立不進場，MA 暖身不足時不交易）。"
                 : maskFilterOn
                   ? strategyVariant === 2
-                  ? "尚無交易：等待前一交易日日K ER20>0.2 的日子 TICK 向上穿越 MIN(MA5,MA10,MA20)（ER≤0.2 不進場，MA 暖身不足時不交易）。"
-                  : "尚無交易：等待前一交易日日K ER20>0.2 的日子 TICK 突破 MAX(MA5,MA10,MA20)（ER≤0.2 不進場，MA 暖身不足時不交易）。"
+                  ? "尚無交易：等待前一交易日日K ER20>0.2 的日子 TICK 向上穿越固定MIN門檻（ER≤0.2 不進場，MA 暖身不足時不交易）。"
+                  : "尚無交易：等待前一交易日日K ER20>0.2 的日子 TICK 突破固定MAX門檻（ER≤0.2 不進場，MA 暖身不足時不交易）。"
                 : strategyVariant === 2
-                  ? "尚無交易：等待 TICK 向上穿越 MIN(MA5,MA10,MA20)（MA 暖身不足時不交易）。"
-                  : "尚無交易：等待 TICK 突破 MAX(MA5,MA10,MA20)（MA 暖身不足時不交易）。"
+                  ? "尚無交易：等待 TICK 向上穿越固定MIN門檻（MA 暖身不足時不交易）。"
+                  : "尚無交易：等待 TICK 突破固定MAX門檻（MA 暖身不足時不交易）。"
               : "尚無交易（收盤模擬：等待收盤價觸發；TICK 觸發請用日K或回測模式）。"
         }
         computing={
@@ -2900,7 +3360,7 @@ export function App() {
           mode === "backtest"
             ? strategyProgress
             : liveDailyTick && tickProgress && !tickProgress.done
-              ? `${comboActive ? "組合遮罩" : ""}逐tick預算中（伺服器端執行，不需開著頁面）… ${tickProgress.computedDays.toLocaleString()}/${tickProgress.totalDays.toLocaleString()} 個交易日（已算至 ${
+              ? `${comboActive ? "組合遮罩" : stopActive ? "停損300" : ""}逐tick預算中（伺服器端執行，不需開著頁面）… ${tickProgress.computedDays.toLocaleString()}/${tickProgress.totalDays.toLocaleString()} 個交易日（已算至 ${
                   tickProgress.computedThroughDay
                     ? fmtDay(tickProgress.computedThroughDay)
                     : "—"
@@ -2916,8 +3376,8 @@ export function App() {
         }
         onRetry={retryStrategy}
         retryLabel={strategyVariant === 2 ? "重新計算策略二" : "重新計算策略一"}
-        entryThresholdLabel={strategyVariant === 2 ? "MIN MA" : "MAX MA"}
-        exitThresholdLabel={strategyVariant === 2 ? "MAX MA" : "MIN MA"}
+        entryThresholdLabel={strategyVariant === 2 ? "MIN門檻" : "MAX門檻"}
+        exitThresholdLabel={strategyVariant === 2 ? "MAX門檻" : "MIN門檻"}
       />
 
       {/* Status / footer */}
@@ -2946,7 +3406,7 @@ export function App() {
             匯入中斷：{importError}
             <button
               type="button"
-              onClick={() => void runImportLoop(true)}
+              onClick={() => void runImportLoop(true, true)}
               className="ml-2 min-h-8 rounded border border-[#2a3444] px-2 text-[#d6deeb]"
             >
               重試匯入
