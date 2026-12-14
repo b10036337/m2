@@ -30,12 +30,14 @@ import {
   cloneStrategyState,
   createErMaskedStrategyState,
   createStrategyState,
-  makePrevDayErLookup,
+  gateIsOpen,
+  makePrevDayGateLookup,
   prevClosesFromHistory,
   simulateBars,
   simulateBarsErMasked,
   summarizeTrades,
   type ErMaskedStrategyState,
+  type MaskMode,
   type StrategyState,
   type StrategySummary,
   type StrategyVariant,
@@ -64,10 +66,10 @@ const INDICATOR_OPTIONS: { key: keyof Toggles; label: string }[] = [
   { key: "maRatio", label: "MAXMA/MINMA 比值（副圖）" },
   { key: "er", label: "ER20 效率比（副圖，門檻0.2）" },
   { key: "erMask", label: "ER盤整遮罩（灰，ER≤0.2，隨ER顯示）" },
-  { key: "chop", label: "CHOP 盤整指數(14)（副圖，門檻50）" },
+  { key: "chop", label: "CHOP 盤整指數(14)（副圖，門檻50，顯示口徑）" },
   { key: "volDry", label: "Volume Dry-up 量比(20)（副圖，<0.7量縮）" },
   { key: "ttm", label: "TTM Squeeze（副圖動量柱）" },
-  { key: "overlap", label: "重疊K棒(5)（副圖，門檻0.6）" },
+  { key: "overlap", label: "重疊K棒(5)（副圖，門檻0.6，顯示口徑）" },
   { key: "vwap", label: "VWAP（當日，夜盤+日盤累計）" },
   { key: "boll", label: "布林(20,2)" },
   { key: "vmc", label: "VuManChu Swing" },
@@ -426,6 +428,12 @@ interface StrategyPanelProps {
   /** ER-mask （ER遮罩過濾） switch shown next to the strategy toggle. */
   maskFilterOn?: boolean;
   onMaskFilterToggle?: (on: boolean) => void;
+  /**
+   * Mask mode selector （單ER / ER+CHOP+重疊組合）, shown only for
+   * 策略二 with the mask on; 策略一 always uses the single-ER gate.
+   */
+  maskMode?: MaskMode;
+  onMaskModeChange?: (mode: MaskMode) => void;
   /** Tick precompute still catching up: stats are partial, not final. */
   partial?: boolean;
 }
@@ -481,6 +489,39 @@ function StrategyPanel(props: StrategyPanelProps) {
               />
               ER遮罩過濾
             </label>
+          )}
+          {props.variant === 2 && props.maskFilterOn && props.onMaskModeChange && (
+            <span
+              role="group"
+              aria-label="遮罩模式"
+              className="flex overflow-hidden rounded-md border border-[#2a3444]"
+            >
+              {(
+                [
+                  { mode: "er", label: "單ER", aria: "遮罩模式單ER" },
+                  {
+                    mode: "combo",
+                    label: "ER+CHOP+重疊",
+                    aria: "遮罩模式組合（ER加CHOP加重疊）",
+                  },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.mode}
+                  type="button"
+                  aria-label={opt.aria}
+                  aria-pressed={(props.maskMode ?? "er") === opt.mode}
+                  onClick={() => props.onMaskModeChange?.(opt.mode)}
+                  className={`min-h-8 px-2.5 text-sm ${
+                    (props.maskMode ?? "er") === opt.mode
+                      ? "bg-[#2a4a7f] font-semibold text-white"
+                      : "bg-[#151a23] text-[#aeb9cc]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </span>
           )}
           <label className="flex min-h-8 cursor-pointer items-center gap-1.5 text-sm text-[#aeb9cc]">
             <input
@@ -591,11 +632,25 @@ function StrategyPanel(props: StrategyPanelProps) {
                       entryThresholdLabel={props.entryThresholdLabel}
                       sideText={
                         props.maskFilterOn
-                          ? `做多 · ER遮罩（前日ER20 ${
-                              trade.entryEr !== null
-                                ? trade.entryEr.toFixed(3)
-                                : "—"
-                            }）`
+                          ? props.variant === 2 && props.maskMode === "combo"
+                            ? `做多 · 組合遮罩（前日ER20 ${
+                                trade.entryEr !== null
+                                  ? trade.entryEr.toFixed(3)
+                                  : "—"
+                              } · CHOP ${
+                                trade.entryChop !== null
+                                  ? trade.entryChop.toFixed(1)
+                                  : "—"
+                              } · 重疊 ${
+                                trade.entryOverlap !== null
+                                  ? trade.entryOverlap.toFixed(2)
+                                  : "—"
+                              }）`
+                            : `做多 · ER遮罩（前日ER20 ${
+                                trade.entryEr !== null
+                                  ? trade.entryEr.toFixed(3)
+                                  : "—"
+                              }）`
                           : undefined
                       }
                       sideColor="#fbbf24"
@@ -752,9 +807,18 @@ export function App() {
   // the plain rules and ER falling back never force-closes. Default on
   // per the user's request; turning it off restores the plain long-only
   // strategy for comparison. Needs the full daily bars (dailyMaskBars)
-  // for the ER lookup, fetched while the filter is on. The 日K分型遮罩
+  // for the gate lookup, fetched while the filter is on. The 日K分型遮罩
   // indicator toggles remain display-only and no longer gate trades.
   const [maskFilterOn, setMaskFilterOn] = useState(true);
+  // Mask mode for 策略二： "er" (default, single-ER gate) or "combo"
+  // (previous day's ER20 > 0.2 AND CHOP14 < 50 AND overlap < 0.6).
+  // 策略一 always uses the single-ER gate; the combo is an opt-in
+  // comparison (picked from many compared combinations, so the panel
+  // labels its overfitting risk) and never replaces the default.
+  const [maskMode, setMaskMode] = useState<MaskMode>("er");
+  const comboActive =
+    maskFilterOn && strategyVariant === 2 && maskMode === "combo";
+  const effectiveMaskMode: MaskMode = strategyVariant === 2 ? maskMode : "er";
   const [btTrades, setBtTrades] = useState<Trade[]>([]);
   const [strategyComputing, setStrategyComputing] = useState(false);
   const [strategyProgress, setStrategyProgress] = useState<string | null>(null);
@@ -768,9 +832,12 @@ export function App() {
   // drives it. While it is still catching up, poll progress so the
   // panel fills in as the server advances.
   const tickTradesQuery = useQuery({
-    queryKey: ["strategyTickTrades", strategyVariant, maskFilterOn],
+    queryKey: ["strategyTickTrades", strategyVariant, maskFilterOn, comboActive],
     queryFn: () =>
-      api.getStrategyTickTrades({ variant: strategyVariant, masked: maskFilterOn }),
+      api.getStrategyTickTrades({
+        variant: strategyVariant,
+        mask: !maskFilterOn ? "none" : comboActive ? "combo" : "er",
+      }),
     enabled: mode === "live" && tf === "1d" && strategyOn,
     refetchInterval: (query) =>
       query.state.data && !query.state.data.progress.done ? 15000 : false,
@@ -804,6 +871,7 @@ export function App() {
   const strategyOnRef = useRef(true);
   const strategyVariantRef = useRef<StrategyVariant>(1);
   const maskFilterOnRef = useRef(true);
+  const maskModeRef = useRef<MaskMode>("er");
   const strategyStateRef = useRef<StrategyState | null>(null);
   const maskedStateRef = useRef<ErMaskedStrategyState | null>(null);
   const dailyMaskBarsRef = useRef<Bar[]>([]);
@@ -947,15 +1015,16 @@ export function App() {
       return out;
     }
     if (maskFilterOn) {
-      // The ER gate reads the previous trading day's daily ER20 from
-      // the full daily history (the loaded intraday window may start
-      // long after the ER warm-up); until those bars arrive there are
-      // no ER-masked trades to show.
+      // The gate reads the previous trading day's daily indicators
+      // from the full daily history (the loaded intraday window may
+      // start long after the warm-up); until those bars arrive there
+      // are no masked trades to show.
       if (dailyMaskBars.length === 0) return [];
       return simulateBarsErMasked(
         revealedBars,
-        makePrevDayErLookup(dailyMaskBars),
+        makePrevDayGateLookup(dailyMaskBars),
         strategyVariant,
+        effectiveMaskMode,
       );
     }
     return simulateBars(revealedBars, strategyVariant);
@@ -965,22 +1034,25 @@ export function App() {
     strategyOn,
     strategyVariant,
     maskFilterOn,
+    effectiveMaskMode,
     dailyMaskBars,
     revealedBars,
     tickTradesQuery.data,
   ]);
   const displayTrades = mode === "live" ? liveTrades : btTrades;
-  // Current ER gate value for the panel subtitle: previous trading
-  // day's daily ER20 for the day on screen (live cursor day / replay
-  // day), so the user can see whether entries are currently allowed.
-  const erLookup = useMemo(
-    () => makePrevDayErLookup(dailyMaskBars),
+  // Current gate values for the panel subtitle: previous trading
+  // day's daily ER20 / CHOP14 / overlap for the day on screen (live
+  // cursor day / replay day), so the user can see whether entries
+  // are currently allowed.
+  const gateLookup = useMemo(
+    () => makePrevDayGateLookup(dailyMaskBars),
     [dailyMaskBars],
   );
   const erGateDay =
     mode === "backtest" ? (btTickInfo?.date ?? null) : (lastBar?.day ?? null);
-  const erGateNow =
-    maskFilterOn && erGateDay ? erLookup(erGateDay) : null;
+  const gateNow =
+    maskFilterOn && erGateDay ? gateLookup(erGateDay) : null;
+  const erGateNow = gateNow?.er ?? null;
   const currentPrice =
     mode === "backtest" ? (btTickInfo?.p ?? lastBar?.c ?? null) : (lastBar?.c ?? null);
   // Mark price for strategy stats: while the tick precompute is partial
@@ -1013,10 +1085,13 @@ export function App() {
     const last = revealedBars[revealedBars.length - 1];
     if (!first || !last) return "計算範圍：尚無K棒";
     if (tf === "1d") {
+      // Progress is for the selected combination (the combo mask
+      // catches up over history on its own schedule).
+      const comboPrefix = comboActive ? "組合遮罩" : "";
       const progress = tickProgress
         ? tickProgress.done
-          ? `逐tick預算完成（${tickProgress.totalDays.toLocaleString()} 個交易日）`
-          : `逐tick預算中：已算至 ${
+          ? `${comboPrefix}逐tick預算完成（${tickProgress.totalDays.toLocaleString()} 個交易日）`
+          : `${comboPrefix}逐tick預算中：已算至 ${
               tickProgress.computedThroughDay
                 ? fmtDay(tickProgress.computedThroughDay)
                 : "—"
@@ -1028,7 +1103,7 @@ export function App() {
     }
     const tfLabel = tf === "60m" ? "60分K" : tf === "5m" ? "5分K" : "1分K";
     return `計算範圍：${fmtBarDateTime(first, tf)} ～ ${fmtBarDateTime(last, tf)}（目前載入的 ${revealedBars.length.toLocaleString()} 根K棒；一般模式${tfLabel} · 收盤模擬：站上／跌破以${tfLabel}收盤價判定，非盤中 TICK，逐 TICK 判定請用日K或回測模式）`;
-  }, [mode, btApplied, btTickInfo, revealedBars, tf, tickProgress]);
+  }, [mode, btApplied, btTickInfo, revealedBars, tf, tickProgress, comboActive]);
   const tradeMarkers = useMemo<TradeMarker[]>(() => {
     if (!strategyOn) return [];
     const markers: TradeMarker[] = [];
@@ -1060,13 +1135,13 @@ export function App() {
         ? [
             {
               id: "s1",
-              label: `${strategyVariant === 2 ? "策略二" : "策略一"}${maskFilterOn ? "＋ER遮罩" : ""}${tickPartial ? "（部分預算）" : ""}`,
+              label: `${strategyVariant === 2 ? "策略二" : "策略一"}${comboActive ? "＋組合遮罩" : maskFilterOn ? "＋ER遮罩" : ""}${tickPartial ? "（部分預算）" : ""}`,
               color: STRATEGY_COLOR,
               trades: displayTrades,
             },
           ]
         : [],
-    [displayTrades, strategyOn, strategyVariant, maskFilterOn, tickPartial],
+    [displayTrades, strategyOn, strategyVariant, maskFilterOn, comboActive, tickPartial],
   );
   const tradeRows = useMemo(
     () => makeTradeRows(displayTrades, strategyPrice),
@@ -1269,14 +1344,18 @@ export function App() {
         // Both share the snapshot shape.
         const useMask = maskFilterOnRef.current;
         const variant = strategyVariantRef.current;
+        // Combo gate is 策略二-only; 策略一 always single-ER.
+        const maskModeForVariant: MaskMode =
+          variant === 2 ? maskModeRef.current : "er";
         let masked: ErMaskedStrategyState | null = null;
         let plain: StrategyState | null = null;
         const initStates = (seed: number[]) => {
           masked = useMask
             ? createErMaskedStrategyState(
                 seed,
-                makePrevDayErLookup(dailyMaskBarsRef.current),
+                makePrevDayGateLookup(dailyMaskBarsRef.current),
                 variant,
+                maskModeForVariant,
               )
             : null;
           plain = useMask ? null : createStrategyState(seed);
@@ -1910,6 +1989,22 @@ export function App() {
   const toggleMaskFilter = (on: boolean) => {
     setMaskFilterOn(on);
     maskFilterOnRef.current = on;
+    if (
+      strategyOnRef.current &&
+      modeRef.current === "backtest" &&
+      btTickIdxRef.current >= 0 &&
+      btDaysRef.current.length > 0
+    ) {
+      void recomputeStrategy(btDayIdxRef.current, btTickIdxRef.current, tfRef.current);
+    }
+  };
+
+  // The mask-mode selector （單ER / ER+CHOP+重疊組合， 策略二 only):
+  // same rebuild contract as the ER-mask toggle.
+  const changeMaskMode = (mode: MaskMode) => {
+    if (mode === maskModeRef.current) return;
+    setMaskMode(mode);
+    maskModeRef.current = mode;
     if (
       strategyOnRef.current &&
       modeRef.current === "backtest" &&
@@ -2675,8 +2770,10 @@ export function App() {
       <StrategyPanel
         ariaLabel={strategyVariant === 2 ? "策略二交易清單" : "策略一交易清單"}
         title={
-          maskFilterOn
-            ? `${strategyVariant === 2 ? "策略二" : "策略一"}＋ER遮罩：前一交易日日K ER20>0.2 才進場 · 只做多`
+          comboActive
+            ? "策略二＋組合遮罩：前一交易日 ER20>0.2 且 CHOP14<50 且重疊率<0.6 才進場 · 只做多"
+            : maskFilterOn
+              ? `${strategyVariant === 2 ? "策略二" : "策略一"}＋ER遮罩：前一交易日日K ER20>0.2 才進場 · 只做多`
             : mode === "live" && tf !== "1d"
               ? // Live intraday is a bar-close simulation: the rules
                 // below are judged close-to-close, never by ticks.
@@ -2695,13 +2792,19 @@ export function App() {
               ? "一般模式 · 收盤模擬（站上／跌破以收盤價判定，非 TICK）"
               : "回測模式 · 逐 TICK 判定（站上／跌破以每一筆 TICK 判定）"
         } · ${
-          maskFilterOn
-            ? `ER遮罩：進場日用前一交易日日K ER20（已確認收盤），>0.2 才允許進場 · 進場後照原規則出場，ER跌回≤0.2不平倉 · 只做多 · 1 口 · 目前週期 MA${
-                erGateNow !== null
-                  ? ` · 目前門檻前日ER20 ${erGateNow.toFixed(3)}（${erGateNow > 0.2 ? ">0.2 可進場" : "≤0.2 不進場"}）`
+          comboActive
+            ? `組合遮罩（離線口徑）：進場日用之前已完成日K ER20>0.2、CHOP14<50、重疊率<0.6（最近5根各自與前一根重疊/自身高低幅平均，與圖上重疊K棒顯示口徑不同）三者同時成立才允許進場 · 進場後照原規則出場，門檻失效不平倉 · 只做多 · 1 口 · 目前週期 MA${
+                gateNow
+                  ? ` · 目前門檻（離線口徑）前日 ER20 ${gateNow.er !== null ? gateNow.er.toFixed(3) : "—"} / CHOP ${gateNow.chop !== null ? gateNow.chop.toFixed(1) : "—"} / 重疊 ${gateNow.overlap !== null ? gateNow.overlap.toFixed(2) : "—"}（${gateIsOpen(gateNow, "combo") ? "三者成立可進場" : "未全成立不進場"}）`
                   : ""
               }`
-            : "只做多 · 1 口 · 目前週期 MA"
+            : maskFilterOn
+              ? `ER遮罩：進場日用前一交易日日K ER20（已確認收盤），>0.2 才允許進場 · 進場後照原規則出場，ER跌回≤0.2不平倉 · 只做多 · 1 口 · 目前週期 MA${
+                  erGateNow !== null
+                    ? ` · 目前門檻前日ER20 ${erGateNow.toFixed(3)}（${erGateNow > 0.2 ? ">0.2 可進場" : "≤0.2 不進場"}）`
+                    : ""
+                }`
+              : "只做多 · 1 口 · 目前週期 MA"
         }`}
         color={STRATEGY_COLOR}
         toggleLabel={strategyVariant === 2 ? "策略二開關" : "策略一開關"}
@@ -2711,6 +2814,8 @@ export function App() {
         onVariantChange={changeStrategyVariant}
         maskFilterOn={maskFilterOn}
         onMaskFilterToggle={toggleMaskFilter}
+        maskMode={maskMode}
+        onMaskModeChange={changeMaskMode}
         partial={tickPartial}
         summary={strategySummary}
         rows={tradeRows}
@@ -2740,8 +2845,14 @@ export function App() {
         downColor={downColor}
         rangeLabel={calcRangeLabel}
         note={
-          maskFilterOn
+          comboActive
             ? liveDailyTick
+              ? "一般模式日K為逐 TICK 判定（伺服器預算交易清單）：站上／跌破以每一筆 TICK 為準，不是收盤價。組合遮罩：只做多，進場當日的前一交易日日K ER20>0.2、CHOP14<50、重疊率<0.6 三者同時成立才允許買入（門檻用進場日之前已完成日K的離線定義：ER20=|close[-1]-close[-21]|/近20日收盤差絕對值和、CHOP14 的 TR 用前收盤、重疊率=最近5根已完成日K各自與前一根重疊長度/自身高低幅的平均；圖上 CHOP/重疊K棒指標為顯示口徑，數值可能不同）（前一 TICK < MIN 且當 TICK > MIN 向上穿越買入）；進場後照原規則出場（向下穿越 MAX 平倉），門檻失效不強制平倉，也不放空。注意：此組合是多重比較後挑出的最佳組合，有過度擬合風險，歷史績效不代表未來；預設仍為單ER遮罩。"
+              : mode === "live"
+                ? "一般模式分K為收盤模擬：站上／跌破只看K棒收盤價，盤中 TICK 站上不算，逐 TICK 判定請用日K或回測模式。組合遮罩：只做多，進場日的前一交易日日K ER20>0.2、CHOP14<50、重疊率<0.6 三者同時成立才允許買入（門檻用進場日之前已完成日K的離線定義：ER20=|close[-1]-close[-21]|/近20日收盤差絕對值和、CHOP14 的 TR 用前收盤、重疊率=最近5根已完成日K各自與前一根重疊長度/自身高低幅的平均；圖上 CHOP/重疊K棒指標為顯示口徑，數值可能不同）（前一根收盤 < MIN 且當根收盤 > MIN 買入）；進場後照原規則出場（收盤向下穿越 MAX 平倉），門檻失效不強制平倉，也不放空。注意：此組合是多重比較後挑出的最佳組合，有過度擬合風險，歷史績效不代表未來；預設仍為單ER遮罩。"
+                : "回測模式逐 TICK 判定：站上／跌破以每一筆 TICK 為準，不是收盤價。組合遮罩：只做多，進場日的前一交易日日K ER20>0.2、CHOP14<50、重疊率<0.6 三者同時成立才允許進場（門檻用進場日之前已完成日K的離線定義：重疊率=最近5根各自與前一根重疊長度/自身高低幅平均，與圖上重疊K棒顯示口徑不同；只用已確認日K，不偷看當日）；進場後照原規則出場，門檻失效不強制平倉，也不放空。不顯示未來交易。注意：此組合是多重比較後挑出的最佳組合，有過度擬合風險，歷史績效不代表未來；預設仍為單ER遮罩。"
+            : maskFilterOn
+              ? liveDailyTick
               ? strategyVariant === 2
                 ? "一般模式日K為逐 TICK 判定（伺服器預算交易清單）：站上／跌破以每一筆 TICK 為準，不是收盤價。ER遮罩：只做多，進場當日的前一交易日日K ER20>0.2 才允許買入（前一 TICK < MIN 且當 TICK > MIN 向上穿越買入）；進場後照原規則出場（向下穿越 MAX 平倉），ER跌回≤0.2不強制平倉，也不放空。"
                 : "一般模式日K為逐 TICK 判定（伺服器預算交易清單）：站上／跌破以每一筆 TICK 為準，不是收盤價。ER遮罩：只做多，進場當日的前一交易日日K ER20>0.2 才允許買入（TICK > MAX 買入）；進場後照原規則出場（TICK < MIN 平倉），ER跌回≤0.2不強制平倉，也不放空。"
@@ -2759,7 +2870,7 @@ export function App() {
         emptyText={
           liveDailyTick
             ? tickProgress && !tickProgress.done
-              ? `逐tick預算中（已算至 ${
+              ? `${comboActive ? "組合遮罩" : ""}逐tick預算中（已算至 ${
                   tickProgress.computedThroughDay
                     ? fmtDay(tickProgress.computedThroughDay)
                     : "—"
@@ -2767,11 +2878,13 @@ export function App() {
               : "此日期範圍尚無交易。"
             : maskFilterOn && dailyMaskBars.length === 0
               ? dailyMaskLoading
-                ? "ER遮罩日K資料載入中…"
-                : "尚無交易：ER遮罩日K資料尚未載入。"
+                ? "遮罩日K資料載入中…"
+                : "尚無交易：遮罩日K資料尚未載入。"
               : mode === "backtest"
-              ? maskFilterOn
-                ? strategyVariant === 2
+              ? comboActive
+                ? "尚無交易：等待前一交易日 ER20>0.2、CHOP14<50、重疊率<0.6 三者成立的日子 TICK 向上穿越 MIN(MA5,MA10,MA20)（任一門檻不成立不進場，MA 暖身不足時不交易）。"
+                : maskFilterOn
+                  ? strategyVariant === 2
                   ? "尚無交易：等待前一交易日日K ER20>0.2 的日子 TICK 向上穿越 MIN(MA5,MA10,MA20)（ER≤0.2 不進場，MA 暖身不足時不交易）。"
                   : "尚無交易：等待前一交易日日K ER20>0.2 的日子 TICK 突破 MAX(MA5,MA10,MA20)（ER≤0.2 不進場，MA 暖身不足時不交易）。"
                 : strategyVariant === 2
@@ -2787,7 +2900,7 @@ export function App() {
           mode === "backtest"
             ? strategyProgress
             : liveDailyTick && tickProgress && !tickProgress.done
-              ? `逐tick預算中（伺服器端執行，不需開著頁面）… ${tickProgress.computedDays.toLocaleString()}/${tickProgress.totalDays.toLocaleString()} 個交易日（已算至 ${
+              ? `${comboActive ? "組合遮罩" : ""}逐tick預算中（伺服器端執行，不需開著頁面）… ${tickProgress.computedDays.toLocaleString()}/${tickProgress.totalDays.toLocaleString()} 個交易日（已算至 ${
                   tickProgress.computedThroughDay
                     ? fmtDay(tickProgress.computedThroughDay)
                     : "—"

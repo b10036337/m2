@@ -39,16 +39,18 @@ export const bars5m = barTable("bars_5m");
 export const bars60m = barTable("bars_60m");
 export const bars1d = barTable("bars_1d");
 
-// Precomputed tick-by-tick strategy trades for live daily mode: all four
-// combinations (variant 1/2 x ER mask off/on) simulated server-side
-// over every imported trading day's ticks with daily MA5/MA10/MA20, so
-// live markers/list/stats are tick-judged （站上/跌破以 TICK 判定）
-// instead of a bar-close simulation. masked=1 is the ER mask: long
-// only, entries allowed only when the previous trading day's daily
-// ER20 > 0.2 (stored per trade in entry_er); exits follow the plain
-// variant rules. trade_no is the simulator's trade id within its
-// combination; the open trade's row has null exit fields until it
-// closes.
+// Precomputed tick-by-tick strategy trades for live daily mode: five
+// combinations simulated server-side over every imported trading
+// day's ticks with daily MA5/MA10/MA20, so live markers/list/stats
+// are tick-judged （站上/跌破以 TICK 判定） instead of a bar-close
+// simulation. masked codes: 0 = no mask, 1 = ER mask (variant 1/2,
+// long only, entries allowed only when the previous trading day's
+// daily ER20 > 0.2, stored per trade in entry_er), 2 = combo mask
+// （策略二 only: previous day's ER20 > 0.2 AND CHOP14 < 50 AND 5-bar
+// overlap < 0.6, stored in entry_er/entry_chop/entry_overlap); exits
+// always follow the plain variant rules. trade_no is the simulator's
+// trade id within its combination; the open trade's row has null exit
+// fields until it closes.
 export const strategyTickTrades = sqliteTable(
   "strategy_tick_trades",
   {
@@ -64,6 +66,11 @@ export const strategyTickTrades = sqliteTable(
     // ER-masked trades only: previous trading day's daily ER20 at entry
     // (always > 0.2); null for the unmasked combinations.
     entryEr: real("entry_er"),
+    // Combo-masked （策略二 ER+CHOP+重疊） trades only: previous trading
+    // day's daily CHOP14 (always < 50) and overlap rate (always < 0.6)
+    // at entry; null for every other combination.
+    entryChop: real("entry_chop"),
+    entryOverlap: real("entry_overlap"),
     exitTs: integer("exit_ts"),
     exitDay: text("exit_day"),
     exitPrice: integer("exit_price"),
@@ -75,9 +82,11 @@ export const strategyTickTrades = sqliteTable(
 );
 
 // Resumable precompute checkpoint (single row, id = 1): the last trading
-// day fully simulated and the four simulators' serialized state after
-// it, so chunked precompute calls continue exactly where they stopped
-// and new trading days append without recomputing history.
+// day fully simulated and the simulators' serialized state after it
+// (the combo-mask simulator tracks its own last day inside state_json
+// while it catches up over history), so chunked precompute calls
+// continue exactly where they stopped and new trading days append
+// without recomputing history.
 export const strategyTickCheckpoint = sqliteTable("strategy_tick_checkpoint", {
   id: integer("id").primaryKey(),
   lastDay: text("last_day"),

@@ -217,14 +217,18 @@ export const CHOP_TRENDING_LEVEL = 38.2;
  * period-1. Near 100 = price churned inside a narrow range （盤整）,
  * near 0 = it travelled in one direction （趨勢）. The user's verdict
  * threshold is 50 (CHOP < 50 trending, >= 50 choppy); 61.8 / 38.2
- * remain as faint Fibonacci reference levels. Display only — no strategy logic
- * reads it. Computed from the current timeframe's bars; in tick
+ * remain as faint Fibonacci reference levels. This is the DISPLAY
+ * caliber (current timeframe, forming bar included, clamped
+ * 0..100); the 策略二 combo mask gate uses the offline definition on
+ * completed daily bars before the entry day (strategy.ts), so the
+ * two can read differently on the same day.
+ * Computed from the current timeframe's bars; in tick
  * replay the forming bar's H/L/C are the played ticks only, so the
  * tail moves tick by tick with no future data. A perfectly flat
  * window (zero range) has no defined value and reads null.
  */
 /** True range per bar; the first bar of a segment reads H-L. */
-export function trueRangeSeries(bars: Bar[]): number[] {
+export function trueRangeSeries(bars: Pick<Bar, "h" | "l" | "c">[]): number[] {
   return bars.map((bar, i) => {
     const prevClose = i > 0 ? bars[i - 1]?.c : undefined;
     if (prevClose === undefined) return bar.h - bar.l;
@@ -236,7 +240,10 @@ export function trueRangeSeries(bars: Bar[]): number[] {
   });
 }
 
-export function choppinessIndex(bars: Bar[], period = CHOP_PERIOD): Series {
+export function choppinessIndex(
+  bars: Pick<Bar, "h" | "l" | "c">[],
+  period = CHOP_PERIOD,
+): Series {
   const out: Series = new Array(bars.length).fill(null);
   if (period < 2) return out;
   const trueRange = trueRangeSeries(bars);
@@ -395,9 +402,16 @@ export const OVERLAP_THRESHOLD = 0.6;
  * indicator averages the pair rates inside the last `period` bars
  * (period-1 pairs), so >= OVERLAP_THRESHOLD (0.6) marks sideways
  * churn where bars keep covering each other. Null until `period`
- * bars exist. Forming bar uses played ticks only. Display only.
+ * bars exist. Forming bar uses played ticks only. This is the
+ * DISPLAY caliber; the 策略二 combo mask gate uses the offline
+ * definition instead (last 5 completed daily bars, each vs its
+ * predecessor, divided by its OWN range — strategy.ts), which reads
+ * systematically lower than this smaller-range version.
  */
-export function overlapRate(bars: Bar[], period = OVERLAP_PERIOD): Series {
+export function overlapRate(
+  bars: Pick<Bar, "h" | "l">[],
+  period = OVERLAP_PERIOD,
+): Series {
   const out: Series = new Array(bars.length).fill(null);
   const pair: (number | null)[] = new Array(bars.length).fill(null);
   for (let i = 1; i < bars.length; i++) {

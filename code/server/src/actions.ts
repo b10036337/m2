@@ -17,10 +17,11 @@
 //
 // Live daily mode strategy trades are also tick-judged （站上/跌破以 TICK
 // 判定，not bar closes): precomputeStrategyTicks walks every imported
-// trading day's ticks in order, running all four strategy combinations
-// (variant 1/2 x ER mask off/on, daily MA; the ER mask is long-only
-// with entries gated on the previous trading day's daily ER20 > 0.2)
-// with the exact simulator
+// trading day's ticks in order, running all five strategy combinations
+// (variant 1/2 x ER mask off/on, plus 策略二 with the ER+CHOP+overlap
+// combo mask; daily MA; both masks are long-only with entries gated
+// on the previous trading day's confirmed daily indicators) with the
+// exact simulator
 // the client uses for backtest replay, and stores the trades plus a
 // resumable checkpoint. It is chunked like the import (time budget per
 // call, parallel download prefetch, sequential simulation) and driven
@@ -41,8 +42,9 @@ import {
   applyStrategyTick,
   createErMaskedStrategyState,
   createStrategyState,
-  makePrevDayErLookup,
+  makePrevDayGateLookup,
   type ErMaskedStrategyState,
+  type GateValues,
   type StrategyState,
   type StrategyVariant,
   type Trade,
@@ -233,6 +235,8 @@ const strategyTradeSchema = z.object({
   entryThreshold: z.number(),
   side: z.enum(["long", "short"]),
   entryEr: z.number().nullable(),
+  entryChop: z.number().nullable(),
+  entryOverlap: z.number().nullable(),
   exitTs: z.number().nullable(),
   exitDay: z.string().nullable(),
   exitPrice: z.number().nullable(),
@@ -268,6 +272,8 @@ function toStrategyTrade(
     entryThreshold: row.entryThreshold,
     side: row.side,
     entryEr: row.entryEr,
+    entryChop: row.entryChop,
+    entryOverlap: row.entryOverlap,
     exitTs: row.exitTs,
     exitDay: row.exitDay,
     exitPrice: row.exitPrice,
@@ -277,7 +283,24 @@ function toStrategyTrade(
   };
 }
 
-async function readStrategyProgress(db: Db): Promise<StrategyProgress> {
+/** Mask selection for getStrategyTickTrades; stored as masked 0/1/2. */
+type MaskSelection = "none" | "er" | "combo";
+
+function maskCode(mask: MaskSelection): number {
+  return mask === "combo" ? 2 : mask === "er" ? 1 : 0;
+}
+
+/**
+ * Precompute progress for one mask selection. The four original
+ * combinations (none/er) share the checkpoint's lastDay; the combo
+ * combination catches up over history on its own lastDay (inside the
+ * checkpoint JSON) until it reaches the same day, so its progress is
+ * reported separately while it is behind.
+ */
+async function readStrategyProgress(
+  db: Db,
+  mask: MaskSelection = "er",
+): Promise<StrategyProgress> {
   const days = await db
     .select({ date: schema.catalog.date })
     .from(schema.catalog)
@@ -292,13 +315,26 @@ async function readStrategyProgress(db: Db): Promise<StrategyProgress> {
     .where(eq(schema.strategyTickCheckpoint.id, 1))
     .limit(1);
   const lastDay = days[days.length - 1]?.date ?? null;
-  // A checkpoint from an older strategy definition (pre-ER-mask) is
-  // stale: its trades must never be served under the ER label, and the
-  // precompute restarts from scratch on its next run. Report zero
-  // progress until then.
-  const checkpointCurrent =
-    checkpoint !== undefined && checkpointVersion(checkpoint.stateJson) === CHECKPOINT_VERSION;
-  const computedThroughDay = checkpointCurrent ? (checkpoint?.lastDay ?? null) : null;
+  // A checkpoint from an older strategy definition (pre-ER-mask,
+  // version < 2) is stale: its trades must never be served under the
+  // ER label, and the precompute restarts from scratch on its next
+  // run. Report zero progress until then. Version 2 (ER mask) is
+  // current for the none/er combinations; the combo combination only
+  // counts from version 4 (offline gate definitions), so a v2/v3
+  // checkpoint reports zero combo progress — and serves no combo
+  // trades — until the precompute reruns it.
+  let computedThroughDay: string | null = null;
+  if (checkpoint !== undefined) {
+    const version = checkpointVersion(checkpoint.stateJson);
+    if (version >= 2) {
+      computedThroughDay =
+        mask === "combo"
+          ? version >= 4
+            ? checkpointComboLastDay(checkpoint.stateJson)
+            : null
+          : checkpoint.lastDay;
+    }
+  }
   const computedDays =
     computedThroughDay === null
       ? 0
@@ -590,22 +626,26 @@ export const Actions = {
 
   getStrategyTickTrades: defineAction({
     description:
-      "回傳一般模式日K用的逐tick預算策略交易（策略一/二、ER遮罩開/關四種組合之一；ER遮罩只做多、進場需前一交易日日K ER20>0.2，站上/跌破以每一筆TICK判定）與預算進度（已算至哪個交易日/共多少交易日）。",
+      "回傳一般模式日K用的逐tick預算策略交易（策略一/二 × mask=none 無遮罩 / er 單ER遮罩 / combo ER+CHOP+重疊組合遮罩（僅策略二）五種組合之一；遮罩只做多，進場需前一交易日日K ER20>0.2，組合遮罩另需 CHOP14<50 且重疊率<0.6（門檻皆用進場日之前已完成日K的離線定義：ER20=|close[-1]-close[-21]|/近20日|收盤差|和、CHOP14=100*log10(近14日TR和/(14日最高-最低))/log10(14)且TR用前收盤、重疊率=最近5根已完成日K各自與前一根重疊長度/自身高低幅的平均，與圖上指標顯示口徑不同），站上/跌破以每一筆TICK判定）與該組合的預算進度（已算至哪個交易日/共多少交易日）。",
     request: z.object({
       variant: z.union([z.literal(1), z.literal(2)]),
-      masked: z.boolean(),
+      mask: z.enum(["none", "er", "combo"]),
     }),
     response: z.object({
       trades: z.array(strategyTradeSchema),
       progress: strategyProgressSchema,
     }),
     async handler(ctx, args) {
+      if (args.mask === "combo" && args.variant !== 2) {
+        throw new Error("組合遮罩（ER+CHOP+重疊）僅適用策略二");
+      }
       const db = ctx.db<typeof schema>();
-      const progress = await readStrategyProgress(db);
+      const progress = await readStrategyProgress(db, args.mask);
       if (progress.computedThroughDay === null) {
-        // No current-version checkpoint yet (never run, or a stale
-        // pre-ER-mask checkpoint awaiting its rerun): serve no trades
-        // rather than old-definition rows.
+        // No current-version checkpoint for this combination yet
+        // (never run, a stale pre-ER-mask checkpoint awaiting its
+        // rerun, or the combo combination not started): serve no
+        // trades rather than old-definition rows.
         return { trades: [], progress };
       }
       const rows = await db
@@ -614,7 +654,7 @@ export const Actions = {
         .where(
           and(
             eq(schema.strategyTickTrades.variant, args.variant),
-            eq(schema.strategyTickTrades.masked, args.masked ? 1 : 0),
+            eq(schema.strategyTickTrades.masked, maskCode(args.mask)),
           ),
         )
         .orderBy(asc(schema.strategyTickTrades.tradeNo));
@@ -624,7 +664,7 @@ export const Actions = {
 
   precomputeStrategyTicks: defineAction({
     description:
-      "分批預算一般模式日K的逐tick策略交易：依交易日順序下載tick，同時模擬策略一/二×ER遮罩開/關四種組合（ER遮罩只做多、進場需前一交易日日K ER20>0.2、出場照原規則）並存入資料庫，可中斷續跑（budgetMs/maxDays），新交易日自動接續；舊版（分型遮罩）預算會自動清除重跑，reset=true 亦會清除重算。",
+      "分批預算一般模式日K的逐tick策略交易：依交易日順序下載tick，同時模擬五種組合（策略一/二×ER遮罩開/關，及策略二 ER+CHOP+重疊組合遮罩；遮罩只做多、進場需前一交易日日K ER20>0.2，組合另需CHOP14<50且重疊率<0.6（離線定義：重疊率為最近5根已完成日K各自與前一根重疊長度/自身高低幅平均）、出場照原規則）並存入資料庫，可中斷續跑（budgetMs/maxDays），新交易日自動接續，組合組落後時只補跑組合組不重跑其他組；舊版（分型遮罩）預算會自動清除重跑，reset=true 亦會清除重算。回傳進度為原四組的進度，組合組進度用 getStrategyTickTrades mask=combo 查詢。",
     request: z.object({
       budgetMs: z.number().int().min(1000).max(540000).default(50000),
       maxDays: z.number().int().min(1).max(5000).default(400),
@@ -664,12 +704,21 @@ interface SerializedBase {
   open: Trade | null;
 }
 
-// Checkpoint format version. Version 2 = ER mask (long-only, entry
-// gate previous-day daily ER20 > 0.2). Version 1 (no version field)
-// was the daily-fractal pink/green mask; a stale checkpoint makes the
-// precompute clear all four combinations and rerun from the first
-// trading day, and getStrategyTickTrades serves nothing meanwhile.
-const CHECKPOINT_VERSION = 2;
+// Checkpoint format version. Version 4 aligns the combo-mask gate
+// with the offline backtest definitions (overlap = last 5 completed
+// daily bars each vs its predecessor over its OWN range; v3 reused
+// the chart display overlap — 4 pairs over the smaller range — which
+// read higher and produced 48 trades/+2,366 instead of the offline
+// 78/+13,800 net). Upgrading from v3 clears only the combo rows and
+// reruns the combo combination from the first trading day; the four
+// original combinations keep their state untouched. Version 3 added
+// the 策略二 combo-mask simulator with its own comboLastDay. Version
+// 2 = ER mask (long-only, entry gate previous-day daily ER20 > 0.2).
+// Version 1 (no version field) was the daily-fractal pink/green mask;
+// a stale checkpoint makes the precompute clear all combinations and
+// rerun from the first trading day, and getStrategyTickTrades serves
+// nothing meanwhile.
+const CHECKPOINT_VERSION = 4;
 
 function checkpointVersion(stateJson: string): number {
   try {
@@ -680,13 +729,37 @@ function checkpointVersion(stateJson: string): number {
   }
 }
 
+function checkpointComboLastDay(stateJson: string): string | null {
+  try {
+    const parsed = JSON.parse(stateJson) as { comboLastDay?: unknown };
+    return typeof parsed.comboLastDay === "string" ? parsed.comboLastDay : null;
+  } catch {
+    return null;
+  }
+}
+
+interface SerializedMasked {
+  base: SerializedBase;
+  gateDay: string | null;
+  gate: GateValues | null;
+}
+
+/** Version 2 masked state, before the gate carried CHOP/overlap. */
+interface SerializedMaskedV2 {
+  base: SerializedBase;
+  erDay: string | null;
+  entryEr: number | null;
+}
+
 interface SerializedCheckpoint {
   version: number;
   lastDay: string | null;
   plain1: SerializedBase;
   plain2: SerializedBase;
-  masked1: { base: SerializedBase; erDay: string | null; entryEr: number | null };
-  masked2: { base: SerializedBase; erDay: string | null; entryEr: number | null };
+  masked1: SerializedMasked;
+  masked2: SerializedMasked;
+  combo2: SerializedMasked;
+  comboLastDay: string | null;
 }
 
 function serializeBase(s: StrategyState): SerializedBase {
@@ -708,6 +781,12 @@ function serializeBase(s: StrategyState): SerializedBase {
 
 function reviveBase(ser: SerializedBase): StrategyState {
   const open = ser.open ? { ...ser.open } : null;
+  // Open trades saved by older checkpoint versions lack the combo
+  // gate fields.
+  if (open) {
+    open.entryChop ??= null;
+    open.entryOverlap ??= null;
+  }
   return {
     prevCloses: [...ser.prevCloses],
     sum4: ser.sum4,
@@ -728,14 +807,35 @@ function reviveBase(ser: SerializedBase): StrategyState {
   };
 }
 
-// ER gate for one trading day: the previous trading day's confirmed
-// daily ER20 (makePrevDayErLookup over the full daily history — a
-// day's value reads only closes through the previous trading day, so
-// no forming-bar or future data). Same lookup the client builds for
-// backtest replay and live intraday simulation.
-function makeServerErLookup(dailyBars: Bar[]): (day: string) => number | null {
-  return makePrevDayErLookup(dailyBars);
+function serializeMasked(s: ErMaskedStrategyState): SerializedMasked {
+  return { base: serializeBase(s.base), gateDay: s.gateDay, gate: s.gate };
 }
+
+function reviveMasked(
+  ser: SerializedMasked | SerializedMaskedV2,
+  gateForDay: (day: string) => GateValues | null,
+  variant: StrategyVariant,
+  mode: "er" | "combo",
+): ErMaskedStrategyState {
+  // Version 2 checkpoints cached only the ER value; the gate is
+  // re-resolved on the next trading day anyway, so carrying it as a
+  // partial GateValues is exact for the day it belongs to.
+  const gateDay = "gateDay" in ser ? ser.gateDay : ser.erDay;
+  const gate: GateValues | null =
+    "gate" in ser
+      ? ser.gate
+      : ser.entryEr === null
+        ? null
+        : { er: ser.entryEr, chop: null, overlap: null };
+  return { base: reviveBase(ser.base), gateForDay, variant, mode, gateDay, gate };
+}
+
+// Entry gate for one trading day: the previous trading day's
+// confirmed daily ER20 / CHOP14 / overlap (makePrevDayGateLookup over
+// the full daily history — a day's values read only bars through the
+// previous trading day, so no forming-bar or future data). Same
+// lookup the client builds for backtest replay and live intraday
+// simulation.
 
 let strategyPrecomputeRunning = false;
 
@@ -767,10 +867,13 @@ async function runStrategyPrecompute(
     let saved = checkpointRow
       ? (JSON.parse(checkpointRow.stateJson) as SerializedCheckpoint)
       : null;
-    if (saved && saved.version !== CHECKPOINT_VERSION) {
+    if (saved && saved.version < 2) {
       // Strategy definition changed (fractal mask -> ER mask): the
       // stored trades/checkpoint belong to the old rules, so clear
-      // all four combinations and rerun from the first trading day.
+      // all combinations and rerun from the first trading day.
+      // Version 2 checkpoints upgrade in place: the four original
+      // combinations keep their state, only the combo combination
+      // starts from the first trading day.
       await db.batch([
         db.delete(schema.strategyTickTrades),
         db.delete(schema.strategyTickCheckpoint),
@@ -780,10 +883,30 @@ async function runStrategyPrecompute(
       // Trades without a checkpoint cannot be resumed or trusted
       // (checkpoint and trades are written in the same batch).
       await db.delete(schema.strategyTickTrades);
+    } else if (saved.version < 4) {
+      // Combo gate definition changed (v4 = offline definitions):
+      // the stored combo trades belong to the old display-overlap
+      // caliber, so clear only the combo rows; the combo combination
+      // reruns from the first trading day below while the four
+      // original combinations keep their state.
+      await db
+        .delete(schema.strategyTickTrades)
+        .where(eq(schema.strategyTickTrades.masked, 2));
     }
-    const startIdx = saved?.lastDay
+    // The four original combinations resume after lastDay; the combo
+    // combination resumes after its own comboLastDay (null before
+    // version 4, so it replays history while the others stay put).
+    // The day loop covers the union: each day runs whichever
+    // simulators still need it.
+    const mainStartIdx = saved?.lastDay
       ? catalogDays.findIndex((d) => d.date === saved.lastDay) + 1
       : 0;
+    const savedComboLastDay =
+      saved && saved.version >= 4 ? saved.comboLastDay : null;
+    const comboStartIdx = savedComboLastDay
+      ? catalogDays.findIndex((d) => d.date === savedComboLastDay) + 1
+      : 0;
+    const startIdx = Math.min(mainStartIdx, comboStartIdx);
     const pending = catalogDays.slice(startIdx, startIdx + args.maxDays);
     if (pending.length === 0) {
       return { processedDays: 0, busy: false, error: null };
@@ -804,7 +927,7 @@ async function runStrategyPrecompute(
       c: r.c,
       v: r.v,
     }));
-    const erForDay = makeServerErLookup(dailyBars);
+    const gateForDay = makePrevDayGateLookup(dailyBars);
 
     const plain: Record<StrategyVariant, StrategyState> = {
       1: saved ? reviveBase(saved.plain1) : createStrategyState(),
@@ -812,24 +935,16 @@ async function runStrategyPrecompute(
     };
     const masked: Record<StrategyVariant, ErMaskedStrategyState> = {
       1: saved
-        ? {
-            base: reviveBase(saved.masked1.base),
-            erForDay,
-            variant: 1,
-            erDay: saved.masked1.erDay,
-            entryEr: saved.masked1.entryEr,
-          }
-        : createErMaskedStrategyState([], erForDay, 1),
+        ? reviveMasked(saved.masked1, gateForDay, 1, "er")
+        : createErMaskedStrategyState([], gateForDay, 1, "er"),
       2: saved
-        ? {
-            base: reviveBase(saved.masked2.base),
-            erForDay,
-            variant: 2,
-            erDay: saved.masked2.erDay,
-            entryEr: saved.masked2.entryEr,
-          }
-        : createErMaskedStrategyState([], erForDay, 2),
+        ? reviveMasked(saved.masked2, gateForDay, 2, "er")
+        : createErMaskedStrategyState([], gateForDay, 2, "er"),
     };
+    const combo: ErMaskedStrategyState =
+      saved && saved.version >= 4
+        ? reviveMasked(saved.combo2, gateForDay, 2, "combo")
+        : createErMaskedStrategyState([], gateForDay, 2, "combo");
 
     const deadline = Date.now() + args.budgetMs;
     // Parallel download prefetch, sequential simulation: the simulators
@@ -884,6 +999,7 @@ async function runStrategyPrecompute(
     let processedDays = 0;
     let error: string | null = null;
     let lastDay: string | null = saved?.lastDay ?? null;
+    let comboLastDay: string | null = savedComboLastDay;
     try {
       for (let i = 0; i < pending.length; i++) {
         if (processedDays > 0 && Date.now() >= deadline) break;
@@ -934,22 +1050,28 @@ async function runStrategyPrecompute(
           ) / 86400000,
         );
         const bucketS = epochDay * SESSION_MINUTES;
+        // Which simulators still need this day: while the combo
+        // combination catches up over history, the four original
+        // combinations (already past it) do not rerun.
+        const absIdx = startIdx + i;
+        const runMain = absIdx >= mainStartIdx;
+        const runCombo = absIdx >= comboStartIdx;
         // Trades opened/closed today, keyed by combination + trade id;
         // values are live references, persisted at their end-of-day state.
         const changed = new Map<
           string,
-          { variant: StrategyVariant; masked: boolean; trade: Trade }
+          { variant: StrategyVariant; masked: number; trade: Trade }
         >();
         const noteChanged = (
           variant: StrategyVariant,
-          isMasked: boolean,
+          mask: number,
           state: StrategyState,
         ) => {
           const trade = state.open ?? state.trades[state.trades.length - 1];
           if (trade) {
-            changed.set(`${variant}-${isMasked ? 1 : 0}-${trade.id}`, {
+            changed.set(`${variant}-${mask}-${trade.id}`, {
               variant,
-              masked: isMasked,
+              masked: mask,
               trade,
             });
           }
@@ -961,37 +1083,37 @@ async function runStrategyPrecompute(
             price: day.tickP[t] ?? 0,
             bucketS,
           };
-          if (applyStrategyTick(plain[1], tick, 1)) noteChanged(1, false, plain[1]);
-          if (applyStrategyTick(plain[2], tick, 2)) noteChanged(2, false, plain[2]);
-          if (applyErMaskedStrategyTick(masked[1], tick)) {
-            noteChanged(1, true, masked[1].base);
+          if (runMain) {
+            if (applyStrategyTick(plain[1], tick, 1)) noteChanged(1, 0, plain[1]);
+            if (applyStrategyTick(plain[2], tick, 2)) noteChanged(2, 0, plain[2]);
+            if (applyErMaskedStrategyTick(masked[1], tick)) {
+              noteChanged(1, 1, masked[1].base);
+            }
+            if (applyErMaskedStrategyTick(masked[2], tick)) {
+              noteChanged(2, 1, masked[2].base);
+            }
           }
-          if (applyErMaskedStrategyTick(masked[2], tick)) {
-            noteChanged(2, true, masked[2].base);
+          if (runCombo && applyErMaskedStrategyTick(combo, tick)) {
+            noteChanged(2, 2, combo.base);
           }
         }
-        lastDay = target.date;
+        if (runMain) lastDay = target.date;
+        if (runCombo) comboLastDay = target.date;
         const checkpoint: SerializedCheckpoint = {
           version: CHECKPOINT_VERSION,
           lastDay,
           plain1: serializeBase(plain[1]),
           plain2: serializeBase(plain[2]),
-          masked1: {
-            base: serializeBase(masked[1].base),
-            erDay: masked[1].erDay,
-            entryEr: masked[1].entryEr,
-          },
-          masked2: {
-            base: serializeBase(masked[2].base),
-            erDay: masked[2].erDay,
-            entryEr: masked[2].entryEr,
-          },
+          masked1: serializeMasked(masked[1]),
+          masked2: serializeMasked(masked[2]),
+          combo2: serializeMasked(combo),
+          comboLastDay,
         };
         const statements: BatchItem<"sqlite">[] = [];
-        for (const { variant, masked: isMasked, trade } of changed.values()) {
+        for (const { variant, masked: mask, trade } of changed.values()) {
           const row = {
             variant,
-            masked: isMasked ? 1 : 0,
+            masked: mask,
             tradeNo: trade.id,
             entryTs: trade.entryTs,
             entryDay: trade.entryDay,
@@ -1000,6 +1122,8 @@ async function runStrategyPrecompute(
             entryThreshold: trade.entryThreshold,
             side: trade.side,
             entryEr: trade.entryEr,
+            entryChop: trade.entryChop,
+            entryOverlap: trade.entryOverlap,
             exitTs: trade.exitTs,
             exitDay: trade.exitDay,
             exitPrice: trade.exitPrice,

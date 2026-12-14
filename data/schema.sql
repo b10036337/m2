@@ -1,13 +1,15 @@
--- 台指期 Tradovate 看盤介面 — 最終資料庫 schema（2026-12-14 匯出，最新版）
+-- 台指期 Tradovate 看盤介面 — 最終資料庫 schema（2026-12-14 匯出，含策略二組合遮罩最新版）
 -- 原始 migrations 見 code/drizzle/（0001 範本表、0002 catalog + 四張 K 棒表、
--- 0003 策略逐 tick 預算表、0004 ER 遮罩 entry_er 欄）。
+-- 0003 策略逐 tick 預算表、0004 ER 遮罩 entry_er 欄、
+-- 0005 組合遮罩 entry_chop/entry_overlap 欄）。
 -- 完整資料以 base64 分片隨 repo 上傳，見 EXPORT.md。
 -- K 棒主鍵 s = epochDay(trading_day) * 1140 + session minute offset
 -- （夜盤 0-839、日盤 840-1139）。價格為指數點數整數；量 = 成交數量(B+S)/2。
--- strategy_tick_trades：策略一/二 × ER 遮罩關/開四組逐 tick 預算交易，
--- masked=1 為 ER 遮罩（前一交易日日K ER20 > 0.2 才進場、只做多、原規則出場，
--- entry_er 記錄進場時前日 ER20）；未平倉列 exit_* 為 NULL。
--- strategy_tick_checkpoint：預算續跑檢查點（最後完成交易日 + 四組模擬器狀態）。
+-- strategy_tick_trades：五組逐 tick 預算交易（策略一/二 × ER 遮罩關/開，
+-- 加策略二組合遮罩 masked=2：前一交易日日K ER20 > 0.2 且 CHOP14 < 50 且
+-- 近 5 根重疊率 < 0.6 才進場、只做多、原規則出場，entry_er/entry_chop/
+-- entry_overlap 記錄進場時前日三值）；未平倉列 exit_* 為 NULL。
+-- strategy_tick_checkpoint：預算續跑檢查點（最後完成交易日 + 模擬器狀態）。
 
 CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
 			id SERIAL PRIMARY KEY,
@@ -84,7 +86,7 @@ CREATE TABLE strategy_tick_trades (
   exit_price INTEGER,
   exit_bucket_s INTEGER,
   exit_threshold REAL,
-  exit_reason TEXT, entry_er REAL,
+  exit_reason TEXT, entry_er REAL, entry_chop REAL, entry_overlap REAL,
   PRIMARY KEY (variant, masked, trade_no)
 );
 CREATE TABLE strategy_tick_checkpoint (

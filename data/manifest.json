@@ -4,14 +4,14 @@
     "platform_version": 33,
     "runtime": "typescript",
     "slug": "tai-zhi-qi-tradovate-kan-pan-jie-mian",
-    "version_note": "策略一/二 + ER 遮罩 + MAXMA/MINMA + VWAP + ER/CHOP/量比/TTM/重疊指標 + 逐 tick 預算（2026-12-14 最新版）"
+    "version_note": "策略一/二 + ER 遮罩 + 策略二組合遮罩（ER>0.2 且 CHOP<50 且重疊<0.6，預設單 ER）+ MAXMA/MINMA + VWAP + ER/CHOP/量比/TTM/重疊指標 + 逐 tick 預算（2026-12-14 最新版）"
   },
   "catalog_status": {
     "earliest": "2011-01-03",
     "failed": 2,
-    "fake": 885,
+    "fake": 886,
     "imported": 3906,
-    "latest": "2026-12-12",
+    "latest": "2026-12-13",
     "pending": 0
   },
   "coverage": {
@@ -20,96 +20,96 @@
     "trading_days": 3906
   },
   "database": {
-    "dump_bytes": 49158246,
+    "dump_bytes": 49166172,
     "dump_file": "database.sql.gz",
     "dump_format": "sqlite3 .dump | gzip -9（同 m1 格式）",
-    "dump_sha256": "54823283e9175eaa43b895440feac1519d76a8a52b642e213faad15b0dc04bac",
+    "dump_sha256": "6126f4ea3462c6c08e6a76536b3c50e5177b075a79145e091117f826d4e9590e",
     "encoding": "base64 -w 76，依序切分",
     "parts": [
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part01",
-        "sha256": "b0f8309d1f067356d7ac271db40209fe3d57afe834e2eecb44ccfac5d87ad2db"
+        "sha256": "027f7187e8194f540ea231930a02b2f3fcce05b1e2657de635c74f3e212fcbcf"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part02",
-        "sha256": "54282f22713090547caa286ae24c8f5afdde812bdc59dc10ab7cc537347c2470"
+        "sha256": "cef9ef81c20fbcd451b06e1914ff54859fbc15b51f40e91ae54f7ebea57e0232"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part03",
-        "sha256": "5239f908ff256b6c27f182a8cf3e9ad6d80b8f792d9c9cf4e3aec65ff949e649"
+        "sha256": "78023c302430ff6d0e60e39a7a0e998743a658d8c5bf2c3f9c952f044e59820c"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part04",
-        "sha256": "7e9807ec7e213034e9ecc384a9558c82628bb446ff8e37dac1af27c96c7797e5"
+        "sha256": "fc76736d2b85a6729c799e27aec2c992923204c7740a85155456c8966ea13aab"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part05",
-        "sha256": "4f94ccabc4912e5284eb06de8736bba26736671fa334e3be130ee5233ccdf91a"
+        "sha256": "fbef752089b912bd541a1533e023b490492a9b183d71e759fd92116e47314a5b"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part06",
-        "sha256": "ce9c9626e17e363eae379ca36b3124fcea8a3f8cbc40f4faf2610b24d1edc44e"
+        "sha256": "03bd94b067333532980712d5baa90ace59b91677e71b54d0b6dbdbab60cabbad"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part07",
-        "sha256": "3cea48026723fce75f5281adc590011e8a052853e0d530076b699a276715a827"
+        "sha256": "20e657c80354b7a562f5df43a57291d4b77e92d901b68ef0032ef819d8237fb8"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part08",
-        "sha256": "6478b90f6e095f047d15cdd3673d1496a978a4a7e40a335c054fd59b1df3cf4c"
+        "sha256": "9b681a14069f63dccea22fdae95546bd4aebe2601be8ab64fd79050fff0fee9e"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part09",
-        "sha256": "eae130712570235608e38b6d64dfb61bd254ed156c2e5ceae9c48d45f556b826"
+        "sha256": "fd947c24733d3242169dad85d4134c74bcb5569dcfabbf03157edd8d55a32070"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part10",
-        "sha256": "8f391400faef381395533ffbb09bb12bc8928098da818ffcb794e72c02aeb717"
+        "sha256": "ff84cb1376a19271581772c289d392cd1484a580a642480753b9f8283d429e6e"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part11",
-        "sha256": "ebe27a091e168df71345763b7bf6067b4f2ffdd0c9e0da84eab8ca921344509e"
+        "sha256": "1df7dfa8d770ed7f5fe19550f596c2a28d22fa48e89907a33586c9b5f01da995"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part12",
-        "sha256": "c47d0f437b27186df8e8c69ee55ec74f38c8c0a8871068952a5ff46bc19ac03f"
+        "sha256": "3721875239551516d3e76e135c30b3ff04f0ede4a8d320fc6c391f5a666b74bc"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part13",
-        "sha256": "85df9b7679e413aa318dce7bf71c39e0d87d33d2b34156c6cb9c905b11a3cbde"
+        "sha256": "56e97a582b153cca472816ab4659a2910049fcce4ef9b99943bc3cd74fb99bfa"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part14",
-        "sha256": "94182894f24fb6c346af05bacb1af2b57e29c31d20cd56dddd28250ecebfb5fa"
+        "sha256": "b5105c73cd3142688260d73ae73dd4bab0952236ad6ab76f6c4df0d7d82ff983"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part15",
-        "sha256": "210834b00c134957e30b3e3a86fc913ca597a723fff1daa5d2a3c90b8fe30d41"
+        "sha256": "2dd493f193a6cc6ad616fee1b583dfc6613b04dc15e15bfa8e043379fcdbcb90"
       },
       {
         "bytes": 4000000,
         "file": "data/database.sql.gz.b64.part16",
-        "sha256": "80bc953afda4489182735ac239516d9ebe3996bda4fa96b79166c4364d1fe5c9"
+        "sha256": "b5012e5bd688833827577963b7b4a1b2e8a7f68aa141bfbb7d7aad0f28b88e2b"
       },
       {
-        "bytes": 2406754,
+        "bytes": 2417461,
         "file": "data/database.sql.gz.b64.part17",
-        "sha256": "606812660847b53458b01fdebea667e1c4741ebb0983c0aa94bdf14778e7d132"
+        "sha256": "2cefa19a7af90c8de04949d8ee1b0f94266bd96e3ee39ece7f8d4360c472b48f"
       }
     ],
     "restore": "cat data/database.sql.gz.b64.part* | base64 -d > database.sql.gz && sha256sum database.sql.gz && gunzip -c database.sql.gz | sqlite3 app.db"
@@ -132,9 +132,9 @@
     "bars_1m": 3082063,
     "bars_5m": 625930,
     "bars_60m": 52231,
-    "catalog": 4793,
+    "catalog": 4794,
     "strategy_tick_checkpoint": 1,
-    "strategy_tick_trades": 1190
+    "strategy_tick_trades": 1270
   },
   "schedules": [
     {
@@ -207,9 +207,19 @@
         "open_trades": 1,
         "variant": 2,
         "win_rate_pct": 79.5
+      },
+      {
+        "closed_trades": 80,
+        "label": "策略二+組合遮罩（ER+CHOP+重疊）",
+        "masked": 2,
+        "net_points": 13997,
+        "open_trades": 0,
+        "realized_max_drawdown": 1684,
+        "variant": 2,
+        "win_rate_pct": 77.5
       }
     ],
-    "note": "四組（策略一/二 × ER 遮罩關/開）伺服器端逐 tick 預算，站上/跌破以 TICK 判定；ER 遮罩=前一交易日日K ER20>0.2 才進場、只做多、進場後照原規則出場。統計未扣費稅。"
+    "note": "五組伺服器端逐 tick 預算（策略一/二 × ER 遮罩關/開，加策略二組合遮罩 masked=2），站上/跌破以 TICK 判定；ER 遮罩=前一交易日日K ER20>0.2 才進場、組合遮罩再加 CHOP14<50 且近 5 根重疊率<0.6，只做多、進場後照原規則出場，介面預設單 ER。統計未扣費稅。"
   },
   "timezone": "Asia/Taipei",
   "verification": {
@@ -220,6 +230,6 @@
       "max_ma5_ma10": 39875,
       "min_ma5_ma10": 38415
     },
-    "unit_tests": "bun test: 109 pass（indicators 86 + strategy 16 + chart 7）"
+    "unit_tests": "bun test: 117 pass（indicators + strategy + chart）"
   }
 }

@@ -31,7 +31,12 @@
 // in server/src so both the client and the precompute action share the
 // exact same logic.
 
-import { ER_TREND_THRESHOLD, efficiencyRatio, type Bar } from "./indicators";
+import {
+  CHOP_THRESHOLD,
+  ER_TREND_THRESHOLD,
+  OVERLAP_THRESHOLD,
+  type Bar,
+} from "./indicators";
 
 export type TradeSide = "long" | "short";
 /** 1 = enter above MAX / exit below MIN; 2 = upward cross of MIN enters / downward cross of MAX exits. */
@@ -59,6 +64,13 @@ export interface Trade {
    * the unmasked strategies.
    */
   entryEr: number | null;
+  /**
+   * Combo-masked （策略二 ER+CHOP+重疊） trades only: the previous
+   * trading day's daily CHOP14 (always < 50) and 5-bar overlap rate
+   * (always < 0.6) in effect on the entry day; null otherwise.
+   */
+  entryChop: number | null;
+  entryOverlap: number | null;
   exitTs: number | null;
   exitDay: string | null;
   exitPrice: number | null;
@@ -260,7 +272,7 @@ function openTrade(
   tick: StrategyTick,
   side: TradeSide,
   threshold: number,
-  entryEr: number | null,
+  gate: GateValues | null,
 ): Trade {
   const trade: Trade = {
     id: s.nextId++,
@@ -270,7 +282,9 @@ function openTrade(
     entryBucketS: tick.bucketS,
     entryThreshold: threshold,
     side,
-    entryEr,
+    entryEr: gate?.er ?? null,
+    entryChop: gate?.chop ?? null,
+    entryOverlap: gate?.overlap ?? null,
     exitTs: null,
     exitDay: null,
     exitPrice: null,
@@ -375,98 +389,193 @@ export function simulateBars(bars: Bar[], variant: StrategyVariant = 1): Trade[]
 }
 
 // ---------------------------------------------------------------------------
-// ER-masked strategies (ER遮罩過濾): strategy 1 or 2, long only, with an
-// entry gate on the daily Kaufman efficiency ratio ER20. An entry tick
-// is allowed only when the PREVIOUS trading day's confirmed daily ER20
-// is strictly above ER_TREND_THRESHOLD (0.2) — the entry day itself
-// never contributes, so the gate uses no forming-bar / future data and
-// is constant within a trading day. Once in, the position exits by the
-// plain variant rules (strategy 1: tick < MIN closes; strategy 2:
-// downward cross of MAX closes); ER falling back to <= 0.2 while
-// holding does NOT force-close, and there is no short side. With the
-// gate off the plain long-only strategies above are the comparison.
-// Equality never triggers: ER exactly 0.2 blocks entry, and a blocked
-// strategy-2 upward cross is consumed — price must dip below MIN and
-// cross back on a day whose gate is open before it can enter (a
-// strategy-1 level entry, by contrast, fires on the first tick above
-// MAX once a later day's gate opens). Max 1 contract, no pyramiding,
-// one tick cannot both enter and exit — same as the plain strategies.
+// Masked strategies (ER遮罩過濾 / 組合遮罩）: strategy 1 or 2, long only,
+// with an entry gate on the PREVIOUS trading day's confirmed daily
+// indicators — the entry day itself never contributes, so the gate
+// uses no forming-bar / future data and is constant within a trading
+// day. Two mask modes:
+//   "er"    (default, both variants): previous day's daily ER20
+//           strictly above ER_TREND_THRESHOLD (0.2).
+//   "combo" （策略二 only, user-selectable): ER20 > 0.2 AND daily
+//           CHOP14 < CHOP_THRESHOLD (50) AND daily 5-bar overlap rate
+//           < OVERLAP_THRESHOLD (0.6), all as of the previous trading
+//           day. This triple was picked as the best of many compared
+//           filter combinations, so it carries overfitting risk; the
+//           UI labels it as such and the default stays single-ER.
+// The gate values use the OFFLINE backtest definitions (see
+// makePrevDayGateLookup), which differ from the chart's display
+// indicators for overlap: the mask averages the last 5 completed
+// daily bars' overlap with their predecessor over each bar's OWN
+// range, while the display indicator averages 4 adjacent pairs
+// inside the last 5 bars over the SMALLER bar's range. The UI labels
+// the display caliber so the two are never confused.
+// Once in, the position exits by the plain variant rules (strategy 1:
+// tick < MIN closes; strategy 2: downward cross of MAX closes); the
+// gate closing while holding does NOT force-close, and there is no
+// short side. With the mask off the plain long-only strategies above
+// are the comparison. Equality never opens the gate (ER exactly 0.2,
+// CHOP exactly 50, or overlap exactly 0.6 all block entry), and a
+// blocked strategy-2 upward cross is consumed — only that one cross
+// is spent: price must dip below MIN and cross back up, and that new
+// upward cross enters whenever the day's gate is open, including a
+// later re-cross on the same day after an exit (a strategy-1 level
+// entry, by contrast, fires on the first tick
+// above MAX once a later day's gate opens). Max 1 contract, no
+// pyramiding, one tick cannot both enter and exit — same as the
+// plain strategies.
+
+/** Which entry gate a masked simulator uses. */
+export type MaskMode = "er" | "combo";
 
 /**
- * Previous trading day's confirmed daily ER20 for an entry day, or
- * null when it cannot be computed yet (fewer than 21 daily closes up
- * to the previous day, a >16-day segment gap, or an unknown day).
- * Null blocks entry, exactly like ER <= 0.2.
+ * Previous trading day's confirmed daily gate indicators for an entry
+ * day, offline definitions (see makePrevDayGateLookup). Each value is
+ * null when it cannot be computed yet (warm-up or an unknown day);
+ * null blocks entry in the mode that reads it, exactly like a
+ * failing value.
  */
-export type ErForDay = (day: string) => number | null;
+export interface GateValues {
+  /** Daily ER20 as of the previous trading day. */
+  er: number | null;
+  /** Daily CHOP14 as of the previous trading day (combo mode). */
+  chop: number | null;
+  /** Daily 5-bar overlap rate as of the previous trading day (combo). */
+  overlap: number | null;
+}
+
+export type GateForDay = (day: string) => GateValues | null;
 
 /**
- * Build the ER gate lookup from the full daily history: each trading
- * day maps to the ER20 of the previous trading day (computed from
- * daily closes through that previous day only, segment gaps > 16
- * calendar days reset the warm-up like the chart indicators). Safe to
- * build from bars that extend past the replay point — a day's value
- * never reads its own or any later close.
+ * Build the gate lookup from the full daily history: each trading day
+ * maps to the ER20 / CHOP14 / overlap values computed from the
+ * completed daily bars BEFORE it (the entry day itself never
+ * contributes), using the offline backtest definitions exactly:
+ *   ER20    = |close[-1] - close[-21]| / sum of the last 20
+ *             |close diffs|, where close[-1] is the previous trading
+ *             day's close and close[-21] is 20 trading days before it.
+ *   CHOP14  = 100 * log10(sum TR14 / (maxH14 - minL14)) / log10(14)
+ *             over the last 14 completed bars, TR against the
+ *             previous close (the window's first bar reads the close
+ *             before the window; only at the very start of history,
+ *             with no previous close at all, does it fall back to
+ *             H-L). Not clamped to 0..100, unlike the display index.
+ *   overlap = mean over the last 5 completed bars of (overlap length
+ *             with the preceding bar / the bar's OWN high-low range)
+ *             — 5 bars each against its predecessor, so 6 bars of
+ *             history. This is NOT the chart's display overlapRate
+ *             (4 pairs inside 5 bars, divided by the smaller range),
+ *             which reads systematically higher and blocked far more
+ *             entries (gate open ~590 vs ~990 days over 2011-2026).
+ * No segment-gap warm-up reset: the offline run rolls straight over
+ * the imported daily series (which has no >16-day holes anyway).
+ * Safe to build from bars that extend past the replay point — a
+ * day's values never read its own or any later bar.
  */
-export function makePrevDayErLookup(
-  dailyBars: Pick<Bar, "day" | "c">[],
-): ErForDay {
-  // ER20 as of each daily bar, computed once per contiguous segment
-  // (a >16-day gap resets warm-up, like the chart indicators).
-  const erAt: (number | null)[] = new Array(dailyBars.length).fill(null);
-  let segmentStart = 0;
-  const flushSegment = (endExclusive: number) => {
-    const closes = dailyBars.slice(segmentStart, endExclusive).map((b) => b.c);
-    const er = efficiencyRatio(closes, 20);
-    for (let j = 0; j < er.length; j++) {
-      erAt[segmentStart + j] = er[j] ?? null;
-    }
-  };
+export function makePrevDayGateLookup(
+  dailyBars: Pick<Bar, "day" | "h" | "l" | "c">[],
+): GateForDay {
+  const gateByDay = new Map<string, GateValues>();
   for (let i = 1; i < dailyBars.length; i++) {
-    const prev = dailyBars[i - 1];
     const cur = dailyBars[i];
-    if (prev && cur && dayMs(cur.day) - dayMs(prev.day) > SEGMENT_GAP_MS) {
-      flushSegment(i);
-      segmentStart = i;
+    if (!cur) continue;
+    // Last completed bar before the entry day.
+    const last = i - 1;
+    let er: number | null = null;
+    if (last >= 20) {
+      let path = 0;
+      for (let j = last - 19; j <= last; j++) {
+        path += Math.abs((dailyBars[j]?.c ?? 0) - (dailyBars[j - 1]?.c ?? 0));
+      }
+      const net = Math.abs(
+        (dailyBars[last]?.c ?? 0) - (dailyBars[last - 20]?.c ?? 0),
+      );
+      er = path > 0 ? net / path : 0;
     }
+    let chop: number | null = null;
+    if (last >= 13) {
+      let sumTr = 0;
+      let hh = -Infinity;
+      let ll = Infinity;
+      for (let j = last - 13; j <= last; j++) {
+        const b = dailyBars[j];
+        if (!b) continue;
+        const prevClose = j > 0 ? dailyBars[j - 1]?.c : undefined;
+        sumTr +=
+          prevClose === undefined
+            ? b.h - b.l
+            : Math.max(b.h - b.l, Math.abs(b.h - prevClose), Math.abs(b.l - prevClose));
+        if (b.h > hh) hh = b.h;
+        if (b.l < ll) ll = b.l;
+      }
+      const range = hh - ll;
+      if (range > 0 && sumTr > 0) {
+        chop = (100 * Math.log10(sumTr / range)) / Math.log10(14);
+      }
+    }
+    let overlap: number | null = null;
+    if (last >= 5) {
+      let sum = 0;
+      for (let j = last - 4; j <= last; j++) {
+        const a = dailyBars[j - 1];
+        const b = dailyBars[j];
+        if (!a || !b) continue;
+        const shared = Math.max(0, Math.min(a.h, b.h) - Math.max(a.l, b.l));
+        const ownRange = b.h - b.l;
+        sum +=
+          ownRange > 0
+            ? shared / ownRange
+            : a.h === b.h && a.l === b.l
+              ? 1
+              : 0;
+      }
+      overlap = sum / 5;
+    }
+    gateByDay.set(cur.day, { er, chop, overlap });
   }
-  flushSegment(dailyBars.length);
-  const erByDay = new Map<string, number | null>();
-  for (let i = 1; i < dailyBars.length; i++) {
-    const prev = dailyBars[i - 1];
-    const cur = dailyBars[i];
-    if (!prev || !cur) continue;
-    // A segment gap before the entry day closes the gate (the MA
-    // warm-up resets there too), even if the pre-gap ER was > 0.2.
-    const gap = dayMs(cur.day) - dayMs(prev.day) > SEGMENT_GAP_MS;
-    erByDay.set(cur.day, gap ? null : (erAt[i - 1] ?? null));
+  return (day: string): GateValues | null => gateByDay.get(day) ?? null;
+}
+
+/** Whether the day's gate values allow an entry under the mask mode. */
+export function gateIsOpen(gate: GateValues | null, mode: MaskMode): boolean {
+  if (gate === null || gate.er === null || gate.er <= ER_TREND_THRESHOLD) {
+    return false;
   }
-  return (day: string): number | null => erByDay.get(day) ?? null;
+  if (mode === "er") return true;
+  return (
+    gate.chop !== null &&
+    gate.chop < CHOP_THRESHOLD &&
+    gate.overlap !== null &&
+    gate.overlap < OVERLAP_THRESHOLD
+  );
 }
 
 export interface ErMaskedStrategyState {
   /** MA machinery + trades, shared with the plain simulator. */
   base: StrategyState;
-  erForDay: ErForDay;
-  /** Which strategy's thresholds trade behind the ER gate. */
+  gateForDay: GateForDay;
+  /** Which strategy's thresholds trade behind the gate. */
   variant: StrategyVariant;
-  /** Trading day the cached gate value belongs to (null before tick 1). */
-  erDay: string | null;
-  /** Previous trading day's daily ER20 for erDay (null = gate closed). */
-  entryEr: number | null;
+  /** "er" = single-ER gate; "combo" = ER+CHOP+overlap (策略二 only). */
+  mode: MaskMode;
+  /** Trading day the cached gate values belong to (null before tick 1). */
+  gateDay: string | null;
+  /** Previous trading day's gate values for gateDay (null = closed). */
+  gate: GateValues | null;
 }
 
 export function createErMaskedStrategyState(
   prevCloses: number[] = [],
-  erForDay: ErForDay,
+  gateForDay: GateForDay,
   variant: StrategyVariant = 1,
+  mode: MaskMode = "er",
 ): ErMaskedStrategyState {
   return {
     base: createStrategyState(prevCloses),
-    erForDay,
+    gateForDay,
     variant,
-    erDay: null,
-    entryEr: null,
+    mode,
+    gateDay: null,
+    gate: null,
   };
 }
 
@@ -478,10 +587,10 @@ export function cloneErMaskedStrategyState(
 }
 
 /**
- * Feed one tick to the ER-masked strategy. Returns true when a trade
- * opened or closed on this tick. Entries need the day's ER gate open
- * (previous trading day's daily ER20 > 0.2) on top of the variant's
- * entry trigger; exits ignore ER entirely.
+ * Feed one tick to the masked strategy. Returns true when a trade
+ * opened or closed on this tick. Entries need the day's gate open
+ * (previous trading day's daily indicators, per the mask mode) on top
+ * of the variant's entry trigger; exits ignore the gate entirely.
  */
 export function applyErMaskedStrategyTick(
   s: ErMaskedStrategyState,
@@ -489,11 +598,11 @@ export function applyErMaskedStrategyTick(
 ): boolean {
   const base = s.base;
   const mas = advanceBucket(base, tick);
-  // The gate is per trading day (previous day's confirmed ER20), so it
-  // is resolved once when the trading day rolls over.
-  if (s.erDay !== tick.day) {
-    s.erDay = tick.day;
-    s.entryEr = s.erForDay(tick.day);
+  // The gate is per trading day (previous day's confirmed daily
+  // indicators), so it is resolved once when the trading day rolls over.
+  if (s.gateDay !== tick.day) {
+    s.gateDay = tick.day;
+    s.gate = s.gateForDay(tick.day);
   }
   if (!mas) {
     recordPrevTick(base, tick, null);
@@ -503,7 +612,6 @@ export function applyErMaskedStrategyTick(
   const minMa = Math.min(mas.ma5, mas.ma10, mas.ma20);
   let changed = false;
   if (base.open === null) {
-    const gateOpen = s.entryEr !== null && s.entryEr > ER_TREND_THRESHOLD;
     const enter =
       s.variant === 2
         ? base.prevPrice !== null &&
@@ -511,19 +619,24 @@ export function applyErMaskedStrategyTick(
           base.prevPrice < base.prevMinMa &&
           tick.price > minMa
         : tick.price > maxMa;
-    if (gateOpen && enter) {
+    if (gateIsOpen(s.gate, s.mode) && enter) {
       openTrade(
         base,
         tick,
         "long",
         s.variant === 2 ? minMa : maxMa,
-        s.entryEr,
+        // Record only the values the mode actually gated on: combo
+        // trades carry all three, single-ER trades leave CHOP/overlap
+        // null so the list never implies they were checked.
+        s.mode === "combo"
+          ? s.gate
+          : { er: s.gate?.er ?? null, chop: null, overlap: null },
       );
       changed = true;
     }
   } else if (s.variant === 2) {
-    // Exit by the plain rule even if ER has fallen to <= 0.2 since
-    // entry: downward cross of MAX only, never an ER forced close.
+    // Exit by the plain rule even if the gate has closed since entry:
+    // downward cross of MAX only, never a gate forced close.
     if (
       base.prevPrice !== null &&
       base.prevMaxMa !== null &&
@@ -541,13 +654,14 @@ export function applyErMaskedStrategyTick(
   return changed;
 }
 
-/** Bar-close simulation of the ER-masked strategy (live intraday only). */
+/** Bar-close simulation of the masked strategy (live intraday only). */
 export function simulateBarsErMasked(
   bars: Bar[],
-  erForDay: ErForDay,
+  gateForDay: GateForDay,
   variant: StrategyVariant = 1,
+  mode: MaskMode = "er",
 ): Trade[] {
-  const s = createErMaskedStrategyState([], erForDay, variant);
+  const s = createErMaskedStrategyState([], gateForDay, variant, mode);
   for (const bar of bars) {
     applyErMaskedStrategyTick(s, {
       ts: bar.ts,
