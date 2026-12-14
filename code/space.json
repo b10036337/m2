@@ -1,0 +1,8 @@
+{
+  "description": "台指期期貨看盤與回測介面，使用歷史逐筆成交資料繪製K線與技術指標。",
+  "entry": "client/dist/index.html",
+  "name": "台指期 Tradovate 看盤介面",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "tai-zhi-qi-tradovate-kan-pan-jie-mian"
+}
