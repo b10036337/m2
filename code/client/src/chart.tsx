@@ -21,8 +21,14 @@ export interface Toggles {
   maMin: boolean;
   maMax510: boolean;
   maMin510: boolean;
-  /** MAXMA/MINMA ratio deviation sub-pane （盤整 vs 趨勢）. */
+  /** MAXMA/MINMA-1 sub-pane （盤整 vs 趨勢）. */
   maRatio: boolean;
+  /**
+   * MAXMA/MINMA slope(5) sub-pane （斜率）: ((value - value 5 bars ago) /
+   * value 5 bars ago) / 5 for both envelope lines, %/根, zero axis;
+   * both slopes > 0 = 上彎.
+   */
+  slope: boolean;
   /** Session VWAP main-chart line, reset per trading day. */
   vwap: boolean;
   /** Kaufman ER20 efficiency-ratio sub-pane with the 0.2 threshold line. */
@@ -144,8 +150,12 @@ const COLORS = {
   maskGreen: "rgba(61,220,151,0.14)",
   // VWAP: near-white solid line, distinct from every MA color.
   vwap: "#e8edf5",
-  // MAXMA/MINMA ratio deviation sub-pane.
+  // MAXMA/MINMA-1 sub-pane.
   maRatio: "#38bdf8",
+  // Slope sub-pane: same orange/cyan as the MAX/MIN envelope lines so
+  // each slope line reads as its envelope line's direction.
+  slopeMax: "#ff7a1a",
+  slopeMin: "#22d3ee",
   // ER20 efficiency ratio: amber line + bright translucent gray chop
   // mask (ER <= 0.2 盤整； ER > 0.2 trend bars unshaded), distinct from
   // the fractal mask's pink/green so both masks can show at once (the
@@ -169,6 +179,11 @@ const COLORS = {
 
 export function fmtDay(day: string): string {
   return day.replaceAll("-", "/");
+}
+
+/** Slope readout: signed percent per bar, e.g. +0.123%/根 / -0.045%/根. */
+export function fmtSlopePct(v: number): string {
+  return `${v >= 0 ? "+" : ""}${(v * 100).toFixed(3)}%/根`;
 }
 
 /** Taipei wall-clock time of day (HH:MM) for an epoch-ms instant. */
@@ -376,13 +391,14 @@ function drawChart(canvas: HTMLCanvasElement, wrap: HTMLDivElement, p: Props) {
   const plotW = width - axisW;
   const plotH = height - timeH;
   const subPanes: (
-    | "kd" | "rsi" | "macd" | "maRatio" | "er" | "chop"
+    | "kd" | "rsi" | "macd" | "maRatio" | "slope" | "er" | "chop"
     | "volDry" | "ttm" | "overlap"
   )[] = [];
   if (p.toggles.kd) subPanes.push("kd");
   if (p.toggles.rsi) subPanes.push("rsi");
   if (p.toggles.macd) subPanes.push("macd");
   if (p.toggles.maRatio) subPanes.push("maRatio");
+  if (p.toggles.slope) subPanes.push("slope");
   if (p.toggles.er) subPanes.push("er");
   if (p.toggles.chop) subPanes.push("chop");
   if (p.toggles.volDry) subPanes.push("volDry");
@@ -828,7 +844,7 @@ function drawSubPane(
   ctx: CanvasRenderingContext2D,
   p: Props,
   pane:
-    | "kd" | "rsi" | "macd" | "maRatio" | "er" | "chop"
+    | "kd" | "rsi" | "macd" | "maRatio" | "slope" | "er" | "chop"
     | "volDry" | "ttm" | "overlap",
   top: number,
   height: number,
@@ -1058,25 +1074,29 @@ function drawSubPane(
   }
 
   if (pane === "maRatio") {
-    // MAXMA/MINMA deviation %: always >= 0, autoscaled to the visible
-    // window with a zero baseline (near zero = MAs bunched / 盤整，
-    // rising = spreading / 趨勢）.
+    // MAXMA/MINMA-1 (ratio 1.038 shows as 0.038): always >= 0,
+    // autoscaled to the visible window with a zero baseline (near
+    // zero = MAs bunched / 盤整， rising = spreading / 趨勢）.
     let maxV = 0;
     for (let i = iStart; i <= iEnd; i++) {
-      const v = p.indicators.maRatioPct[i];
+      const v = p.indicators.maRatioMinus1[i];
       if (v !== null && v !== undefined && v > maxV) maxV = v;
     }
-    const topV = Math.max(0.5, maxV * 1.15);
+    const topV = Math.max(0.005, maxV * 1.15);
     const y = (v: number) => top + height - 4 - (v / topV) * (height - 14);
     const step = niceStep(topV, 3);
+    // Decimal places so every tick label is exact (0.01 -> 2, 0.005 -> 3).
+    let decimals = 2;
+    while (decimals < 5 && Math.abs(step * 10 ** decimals - Math.round(step * 10 ** decimals)) > 1e-9)
+      decimals++;
     ctx.strokeStyle = "#232c3a";
     ctx.fillStyle = COLORS.axisText;
-    for (let v = 0; v <= topV; v += step) {
+    for (let v = 0; v <= topV + 1e-12; v += step) {
       ctx.beginPath();
       ctx.moveTo(0, y(v));
       ctx.lineTo(plotW, y(v));
       ctx.stroke();
-      ctx.fillText(`${v.toFixed(step < 1 ? 1 : 0)}%`, plotW + 6, y(v));
+      ctx.fillText(v.toFixed(decimals), plotW + 6, y(v));
     }
     // Area fill toward zero, then the line.
     ctx.beginPath();
@@ -1084,7 +1104,7 @@ function drawSubPane(
     let firstX = 0;
     let lastX = 0;
     for (let i = iStart; i <= iEnd; i++) {
-      const v = p.indicators.maRatioPct[i];
+      const v = p.indicators.maRatioMinus1[i];
       if (v === null || v === undefined) continue;
       if (!started) {
         ctx.moveTo(x(i), y(v));
@@ -1102,18 +1122,98 @@ function drawSubPane(
       ctx.fillStyle = hexA(COLORS.maRatio, 0.14);
       ctx.fill();
     }
-    drawLine(ctx, p.indicators.maRatioPct, iStart, iEnd, x, y, COLORS.maRatio, {
+    drawLine(ctx, p.indicators.maRatioMinus1, iStart, iEnd, x, y, COLORS.maRatio, {
       width: 1.5,
     });
-    const lv = p.indicators.maRatioPct[legendIdx];
+    const lv = p.indicators.maRatioMinus1[legendIdx];
     ctx.fillStyle = COLORS.maRatio;
     ctx.fillText(
       lv === null || lv === undefined
-        ? "MAXMA/MINMA —（MA 暖身不足）"
-        : `MAXMA/MINMA +${lv.toFixed(2)}%（比值 ${(1 + lv / 100).toFixed(4)}）`,
+        ? "MAXMA/MINMA-1 —（MA 暖身不足）"
+        : `MAXMA/MINMA-1 ${lv.toFixed(4)}`,
       6,
       top + 10,
     );
+    return;
+  }
+
+  if (pane === "slope") {
+    // MAXMA/MINMA slope(5) （斜率）: ((value - value 5 bars ago) / value
+    // 5 bars ago) / 5 for both envelope lines, %/根. Symmetric autoscale
+    // around the zero axis (dashed); both lines above zero = both
+    // envelope lines rising （上彎）, both below = 下彎. Warm-up bars
+    // (null, before MA20 + 5 bars) never draw.
+    let maxAbs = 0;
+    for (let i = iStart; i <= iEnd; i++) {
+      for (const s of [p.indicators.maMaxSlope, p.indicators.maMinSlope]) {
+        const v = s[i];
+        if (v !== null && v !== undefined && Math.abs(v) > maxAbs) maxAbs = Math.abs(v);
+      }
+    }
+    // Floor so a flat stretch still shows a readable % scale.
+    const topV = Math.max(0.001, maxAbs * 1.15);
+    const y = (v: number) => top + height / 2 - (v / topV) * (height / 2 - 8);
+    const step = niceStep(topV, 2);
+    // Percent axis labels: decimals so each tick label is exact.
+    const stepPct = step * 100;
+    let decimals = 1;
+    while (
+      decimals < 4 &&
+      Math.abs(stepPct * 10 ** decimals - Math.round(stepPct * 10 ** decimals)) > 1e-9
+    )
+      decimals++;
+    ctx.strokeStyle = "#232c3a";
+    ctx.fillStyle = COLORS.axisText;
+    for (let v = step; v <= topV + 1e-12; v += step) {
+      for (const vv of [v, -v]) {
+        ctx.beginPath();
+        ctx.moveTo(0, y(vv));
+        ctx.lineTo(plotW, y(vv));
+        ctx.stroke();
+        ctx.fillText(`${(vv * 100).toFixed(decimals)}%`, plotW + 6, y(vv) + 3);
+      }
+    }
+    // Zero axis: dashed, brighter than the gridlines.
+    ctx.strokeStyle = hexA("#d6deeb", 0.55);
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, y(0));
+    ctx.lineTo(plotW, y(0));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = COLORS.axisText;
+    ctx.fillText("0%", plotW + 6, y(0) + 3);
+    drawLine(ctx, p.indicators.maMaxSlope, iStart, iEnd, x, y, COLORS.slopeMax, {
+      width: 1.5,
+    });
+    drawLine(ctx, p.indicators.maMinSlope, iStart, iEnd, x, y, COLORS.slopeMin, {
+      width: 1.5,
+    });
+    const lvMax = p.indicators.maMaxSlope[legendIdx];
+    const lvMin = p.indicators.maMinSlope[legendIdx];
+    if (
+      lvMax === null || lvMax === undefined ||
+      lvMin === null || lvMin === undefined
+    ) {
+      ctx.fillStyle = COLORS.slopeMax;
+      ctx.fillText("斜率(5) —（暖身不足，需25根K）", 6, top + 10);
+    } else {
+      const verdict =
+        lvMax > 0 && lvMin > 0
+          ? "（兩線>0 上彎）"
+          : lvMax < 0 && lvMin < 0
+            ? "（兩線<0 下彎）"
+            : "（未同步上彎）";
+      let lx = 6;
+      const seg = (text: string, color: string) => {
+        ctx.fillStyle = color;
+        ctx.fillText(text, lx, top + 10);
+        lx += ctx.measureText(text).width;
+      };
+      seg(`斜率(5) MAXMA ${fmtSlopePct(lvMax)} `, COLORS.slopeMax);
+      seg(`MINMA ${fmtSlopePct(lvMin)} `, COLORS.slopeMin);
+      seg(verdict, lvMax > 0 && lvMin > 0 ? "#f23645" : COLORS.axisText);
+    }
     return;
   }
 

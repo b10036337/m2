@@ -6,7 +6,8 @@ slug `tai-zhi-qi-tradovate-kan-pan-jie-mian`，platformVersion 33）
 版本：策略一／二切換 ＋ ER 遮罩 ＋ 策略二組合遮罩（ER＋CHOP＋重疊，
 預設單 ER）＋ 策略一＋ER 停損300（預設出場）＋
 全期回測對照面板 16 列統一真實逐 tick ＋ 更新資料按鈕修復 ＋
-增量匯入（只補新增）＋ MAXMA／MINMA ＋ VWAP ＋
+增量匯入（只補新增）＋ MAXMA／MINMA ＋ MAXMA／MINMA−1 ＋
+斜率指標 ＋ VWAP ＋
 ER／CHOP／量比／TTM Squeeze／重疊率指標 ＋ 逐 tick 預算
 
 ## 資料庫：base64 分片隨 push 上傳
@@ -103,7 +104,9 @@ K 棒主鍵 `s = epochDay(trading_day) * 1140 + session minute offset`
 Schema 見 `data/schema.sql`；原始 migrations 在 `code/drizzle/`
 （0001 範本表、0002 catalog + 四張 K 棒表、0003 策略逐 tick 預算表、
 0004 ER 遮罩 `entry_er` 欄、0005 組合遮罩 `entry_chop`／
-`entry_overlap` 欄；停損300與面板不需新 migration）。
+`entry_overlap` 欄；停損300、面板、MAXMA／MINMA−1 與斜率指標
+皆不需新 migration）。本次僅顯示指標變更，無新交易日、策略定義未改，
+DB dump 分片與 schema.sql 沿用上一版未重傳。
 
 ## 還原 code
 
@@ -119,8 +122,9 @@ Schema 見 `data/schema.sql`；原始 migrations 在 `code/drizzle/`
    `budgetMs: 480000, maxFiles: 5000, refreshCatalog: true`
    反覆呼叫直到 catalog pending = 0（日常運作只增量補新增）。
 4. 驗證：`getStatus` 應回覆蓋 2011-01-03～2026-12-11、3,907 交易日與
-   上表列數；2026-12-11 日K MA5 38,415／MA10 39,875／MA20 39,765；
-   `bun test` 130 項全過。
+   上表列數；2026-12-11 日K MA5 38,415／MA10 39,875／MA20 39,765、
+   MAXMA／MINMA−1 0.0380、斜率(5) MAXMA −0.706%/根／MINMA −0.781%/根；
+   `bun test` 134 項全過。
 
 ## 排程（還原時需重新註冊，排程本身不在 repo 內）
 

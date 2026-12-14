@@ -1,8 +1,10 @@
 // Technical indicators computed client-side from loaded bars (which include
 // up to ~1,000 warm-up bars before the display window so EMA-based values
 // converge). Exactly the requested set: MA5/10/20, MAX(MA5,MA10,MA20),
-// MIN(MA5,MA10,MA20), MAX(MA5,MA10), MIN(MA5,MA10), MAXMA/MINMA ratio,
-// session VWAP, Kaufman efficiency ratio ER20 (with its <= 0.2 gray
+// MIN(MA5,MA10,MA20), MAX(MA5,MA10), MIN(MA5,MA10), MAXMA/MINMA-1,
+// MAXMA/MINMA slope(5) （斜率， ((value - value 5 bars ago) / value 5
+// bars ago) / 5, shown as %/根； both > 0 = 上彎）, session VWAP, Kaufman
+// efficiency ratio ER20 (with its <= 0.2 gray
 // chop mask), Choppiness Index CHOP(14), Volume Dry-up ratio,
 // TTM Squeeze, 5-bar overlap rate, Bollinger(20,2), KD(9,3,3),
 // RSI(14), MACD(12,26,9),
@@ -195,6 +197,37 @@ export function efficiencyRatio(closes: number[], period = 20): Series {
 
 /** ER trend threshold: ER20 strictly above = 趨勢 (unshaded); at/below = 盤整 (gray mask). */
 export const ER_TREND_THRESHOLD = 0.2;
+
+/** Slope lookback in bars （斜率）: value vs the value this many bars ago. */
+export const MA_SLOPE_PERIOD = 5;
+
+/**
+ * Slope （斜率） of a series over `period` bars (default 5), per bar:
+ *   ((value[i] - value[i-period]) / value[i-period]) / period
+ * Applied to MAXMA = MAX(MA5,MA10,MA20) and MINMA = MIN(MA5,MA10,MA20)
+ * so the envelope's direction is quantified: both slopes > 0 means
+ * both envelope lines are rising （上彎）, both < 0 falling （下彎）.
+ * Displayed as percent per bar (%/根）. Null while either endpoint is
+ * null (MA20 warm-up + the lookback, i.e. first value at index 24) or
+ * the base value is not positive; warm-up bars never draw. The forming
+ * bar's slope uses its live MAXMA/MINMA (current tick price in replay)
+ * against the confirmed value 5 bars ago — no future data.
+ */
+export function seriesSlope(values: Series, period = MA_SLOPE_PERIOD): Series {
+  const out: Series = new Array(values.length).fill(null);
+  for (let i = period; i < values.length; i++) {
+    const cur = values[i];
+    const prev = values[i - period];
+    if (
+      cur === null || cur === undefined ||
+      prev === null || prev === undefined || prev <= 0
+    ) {
+      continue;
+    }
+    out[i] = (cur - prev) / prev / period;
+  }
+  return out;
+}
 
 /** Choppiness Index default period and reference levels. */
 export const CHOP_PERIOD = 14;
@@ -872,12 +905,21 @@ export interface IndicatorSet {
   /** MIN(MA5,MA10) per bar — two-MA envelope, null until MA10 warms up. */
   maMin510: Series;
   /**
-   * MAXMA/MINMA deviation in percent: (MAX(MA5,MA10,MA20) /
-   * MIN(MA5,MA10,MA20) - 1) * 100. Always >= 0; near 0 the three MAs
+   * MAXMA/MINMA-1: MAX(MA5,MA10,MA20) / MIN(MA5,MA10,MA20) - 1
+   * (e.g. ratio 1.038 shows as 0.038). Always >= 0; near 0 the three MAs
    * are bunched （盤整）, larger values mean they have spread apart
    * （趨勢）. Null until MA20 warms up.
    */
-  maRatioPct: Series;
+  maRatioMinus1: Series;
+  /**
+   * MAXMA slope(5) （斜率）: ((MAXMA - MAXMA 5 bars ago) / MAXMA 5 bars
+   * ago) / 5 (see seriesSlope), shown as %/根. Null until MA20 warm-up plus
+   * the 5-bar lookback (first value at index 24 of a segment).
+   */
+  maMaxSlope: Series;
+  /** MINMA slope(5), same definition on MIN(MA5,MA10,MA20). Both
+   * slopes > 0 = the envelope is rising （上彎）. */
+  maMinSlope: Series;
   /**
    * Session VWAP: cumulative typical price (H+L+C)/3 weighted by bar
    * volume, reset every trading day (night + day session share the
@@ -935,7 +977,7 @@ function computeSegment(bars: Bar[], closedCount: number): IndicatorSet {
   // version. The forming bar's value likewise moves with the live price.
   const maMax510: Series = new Array(bars.length).fill(null);
   const maMin510: Series = new Array(bars.length).fill(null);
-  const maRatioPct: Series = new Array(bars.length).fill(null);
+  const maRatioMinus1: Series = new Array(bars.length).fill(null);
   for (let i = 0; i < bars.length; i++) {
     const a = ma5[i];
     const b = ma10[i];
@@ -951,7 +993,7 @@ function computeSegment(bars: Bar[], closedCount: number): IndicatorSet {
     const hi = maMax[i];
     const lo = maMin[i];
     if (hi !== null && hi !== undefined && lo !== null && lo !== undefined && lo > 0) {
-      maRatioPct[i] = (hi / lo - 1) * 100;
+      maRatioMinus1[i] = hi / lo - 1;
     }
   }
   // Session VWAP, reset per trading day. The forming bar (last bar in
@@ -982,7 +1024,9 @@ function computeSegment(bars: Bar[], closedCount: number): IndicatorSet {
     maMin,
     maMax510,
     maMin510,
-    maRatioPct,
+    maRatioMinus1,
+    maMaxSlope: seriesSlope(maMax),
+    maMinSlope: seriesSlope(maMin),
     vwap,
     er20: efficiencyRatio(closes, 20),
     chop14: choppinessIndex(bars, CHOP_PERIOD),
@@ -1029,7 +1073,9 @@ export function computeIndicators(bars: Bar[], closedCount = bars.length): Indic
     maMin: empty(),
     maMax510: empty(),
     maMin510: empty(),
-    maRatioPct: empty(),
+    maRatioMinus1: empty(),
+    maMaxSlope: empty(),
+    maMinSlope: empty(),
     vwap: empty(),
     er20: empty(),
     chop14: empty(),
@@ -1066,7 +1112,9 @@ export function computeIndicators(bars: Bar[], closedCount = bars.length): Indic
     copy(out.maMin, seg.maMin);
     copy(out.maMax510, seg.maMax510);
     copy(out.maMin510, seg.maMin510);
-    copy(out.maRatioPct, seg.maRatioPct);
+    copy(out.maRatioMinus1, seg.maRatioMinus1);
+    copy(out.maMaxSlope, seg.maMaxSlope);
+    copy(out.maMinSlope, seg.maMinSlope);
     copy(out.vwap, seg.vwap);
     copy(out.er20, seg.er20);
     copy(out.chop14, seg.chop14);

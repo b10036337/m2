@@ -64,6 +64,7 @@ describe("applyIndicatorToggle: mask mutual exclusion", () => {
     maMax510: false,
     maMin510: false,
     maRatio: false,
+    slope: false,
     er: false,
     erMask: true,
     chop: false,

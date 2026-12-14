@@ -27,6 +27,8 @@ import {
   computeDailyMaskColors,
   computeIndicators,
   efficiencyRatio,
+  MA_SLOPE_PERIOD,
+  seriesSlope,
   ER_TREND_THRESHOLD,
   computeFractals as computeFractalsFull,
   dailyFractalMaskAt,
@@ -1703,28 +1705,28 @@ describe("computeDailyMaskColors equals per-day as-of mask lookup", () => {
   });
 });
 
-// MAXMA/MINMA ratio deviation % and session VWAP.
-describe("MAXMA/MINMA ratio and VWAP", () => {
+// MAXMA/MINMA-1 and session VWAP.
+describe("MAXMA/MINMA-1 and VWAP", () => {
   const mkBar = (i: number, day: string, h: number, l: number, c: number, v: number): Bar => ({
     s: i, day, ts: i * 60000, contract: "202601", o: c, h, l, c, v,
   });
 
-  test("ratio null until MA20 warm-up, then (MAX/MIN-1)*100 and >= 0", () => {
+  test("ratio-1 null until MA20 warm-up, then MAX/MIN-1 and >= 0", () => {
     const closes = Array.from({ length: 40 }, (_, i) => 100 + i * 2 + (i % 3));
     const seq = closes.map((c, i) => mkBar(i, "2026-01-05", c, c, c, 10));
     const ind = computeIndicators(seq);
-    for (let i = 0; i < 19; i++) expect(ind.maRatioPct[i]).toBeNull();
+    for (let i = 0; i < 19; i++) expect(ind.maRatioMinus1[i]).toBeNull();
     for (let i = 19; i < 40; i++) {
       const hi = ind.maMax[i] as number;
       const lo = ind.maMin[i] as number;
-      expect(ind.maRatioPct[i]).toBeCloseTo((hi / lo - 1) * 100, 10);
-      expect(ind.maRatioPct[i] as number).toBeGreaterThan(0);
+      expect(ind.maRatioMinus1[i]).toBeCloseTo(hi / lo - 1, 10);
+      expect(ind.maRatioMinus1[i] as number).toBeGreaterThan(0);
     }
-    // Flat closes: all MAs equal, ratio deviation exactly 0 （盤整）.
+    // Flat closes: all MAs equal, ratio-1 exactly 0 （盤整）.
     const flat = computeIndicators(
       Array.from({ length: 25 }, (_, i) => mkBar(i, "2026-01-05", 100, 100, 100, 10)),
     );
-    expect(flat.maRatioPct[24]).toBe(0);
+    expect(flat.maRatioMinus1[24]).toBe(0);
   });
 
   test("VWAP accumulates typical price x volume within a trading day and resets next day", () => {
@@ -1751,10 +1753,94 @@ describe("MAXMA/MINMA ratio and VWAP", () => {
     );
     const after = computeIndicators(moved);
     expect(after.vwap[24]).not.toBe(before.vwap[24]);
-    expect(after.maRatioPct[24]).not.toBe(before.maRatioPct[24]);
+    expect(after.maRatioMinus1[24]).not.toBe(before.maRatioMinus1[24]);
     // Earlier bars unchanged: no lookahead into the forming bar.
     expect(after.vwap[23]).toBe(before.vwap[23]);
-    expect(after.maRatioPct[23]).toBe(before.maRatioPct[23]);
+    expect(after.maRatioMinus1[23]).toBe(before.maRatioMinus1[23]);
+  });
+});
+
+// MAXMA/MINMA slope(5) （斜率）: ((value - value 5 bars ago) / value 5
+// bars ago) / 5 per bar for both envelope lines; both > 0 = 上彎.
+describe("MAXMA/MINMA slope(5)", () => {
+  const mkBar = (i: number, day: string, c: number): Bar => ({
+    s: i, day, ts: i * 60000, contract: "202601", o: c, h: c, l: c, c, v: 10,
+  });
+
+  test("seriesSlope formula, null endpoints and non-positive base", () => {
+    expect(MA_SLOPE_PERIOD).toBe(5);
+    const slope = seriesSlope([100, 100, 100, 100, 100, 110, null, 90]);
+    for (let i = 0; i < 5; i++) expect(slope[i]).toBeNull();
+    expect(slope[5]).toBeCloseTo(0.02, 12); // +10% over 5 bars = +2%/根
+    expect(slope[6]).toBeNull();
+    expect(slope[7]).toBeCloseTo(-0.02, 12);
+    expect(seriesSlope([0, 0, 0, 0, 0, 10])[5]).toBeNull();
+  });
+
+  test("null until MA20 warm-up + 5 bars (index 24), then envelope formula", () => {
+    const closes = Array.from({ length: 40 }, (_, i) => 100 + i * 2 + (i % 3));
+    const seq = closes.map((c, i) => mkBar(i, "2026-01-05", c));
+    const ind = computeIndicators(seq);
+    for (let i = 0; i < 24; i++) {
+      expect(ind.maMaxSlope[i]).toBeNull();
+      expect(ind.maMinSlope[i]).toBeNull();
+    }
+    for (let i = 24; i < 40; i++) {
+      const hi = ind.maMax[i] as number;
+      const hiPrev = ind.maMax[i - 5] as number;
+      const lo = ind.maMin[i] as number;
+      const loPrev = ind.maMin[i - 5] as number;
+      expect(ind.maMaxSlope[i]).toBeCloseTo((hi - hiPrev) / hiPrev / 5, 12);
+      expect(ind.maMinSlope[i]).toBeCloseTo((lo - loPrev) / loPrev / 5, 12);
+      // Steady rise: both envelope lines rising （上彎）.
+      expect(ind.maMaxSlope[i] as number).toBeGreaterThan(0);
+      expect(ind.maMinSlope[i] as number).toBeGreaterThan(0);
+    }
+    // Flat closes: both slopes exactly 0 (not 上彎）.
+    const flat = computeIndicators(
+      Array.from({ length: 30 }, (_, i) => mkBar(i, "2026-01-05", 100)),
+    );
+    expect(flat.maMaxSlope[29]).toBe(0);
+    expect(flat.maMinSlope[29]).toBe(0);
+    // Steady fall: both slopes negative （下彎）.
+    const down = computeIndicators(
+      Array.from({ length: 40 }, (_, i) => mkBar(i, "2026-01-05", 200 - i * 2)),
+    );
+    expect(down.maMaxSlope[39] as number).toBeLessThan(0);
+    expect(down.maMinSlope[39] as number).toBeLessThan(0);
+  });
+
+  test("forming bar updates slope live; earlier bars unchanged", () => {
+    const seq = Array.from({ length: 30 }, (_, i) =>
+      mkBar(i, "2026-01-05", 100 + i),
+    );
+    const before = computeIndicators(seq);
+    const moved = seq.map((b, i) =>
+      i === 29 ? { ...b, h: 200, l: 129, c: 200 } : b,
+    );
+    const after = computeIndicators(moved);
+    expect(after.maMaxSlope[29]).not.toBe(before.maMaxSlope[29]);
+    expect(after.maMinSlope[29]).not.toBe(before.maMinSlope[29]);
+    expect(after.maMaxSlope[28]).toBe(before.maMaxSlope[28]);
+    expect(after.maMinSlope[28]).toBe(before.maMinSlope[28]);
+  });
+
+  test(">16-day segment break resets slope warm-up", () => {
+    const seg1 = Array.from({ length: 30 }, (_, i) =>
+      mkBar(i, "2026-01-05", 100 + i),
+    );
+    const seg2 = Array.from({ length: 30 }, (_, i) =>
+      mkBar(30 + i, "2026-02-10", 200 + i),
+    );
+    const ind = computeIndicators([...seg1, ...seg2]);
+    expect(ind.maMaxSlope[29]).not.toBeNull();
+    // Second segment: null until its own index 24 (global 54).
+    for (let i = 30; i < 54; i++) {
+      expect(ind.maMaxSlope[i]).toBeNull();
+      expect(ind.maMinSlope[i]).toBeNull();
+    }
+    expect(ind.maMaxSlope[54]).not.toBeNull();
+    expect(ind.maMinSlope[54]).not.toBeNull();
   });
 });
 

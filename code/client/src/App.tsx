@@ -8,6 +8,7 @@ import {
   fmtBarDateTime,
   fmtBarLabel,
   fmtDay,
+  fmtSlopePct,
   fmtTimeTaipei,
   type EquitySeries,
   type Tf,
@@ -65,7 +66,8 @@ const INDICATOR_OPTIONS: { key: keyof Toggles; label: string }[] = [
   { key: "maMin", label: "MIN(MA5,MA10,MA20)" },
   { key: "maMax510", label: "MAX(MA5,MA10)" },
   { key: "maMin510", label: "MIN(MA5,MA10)" },
-  { key: "maRatio", label: "MAXMA/MINMA 比值（副圖）" },
+  { key: "maRatio", label: "MAXMA/MINMA-1（副圖）" },
+  { key: "slope", label: "斜率 MAXMA/MINMA(5)（副圖，%/根，兩線>0上彎）" },
   { key: "er", label: "ER20 效率比（副圖，門檻0.2）" },
   { key: "erMask", label: "ER盤整遮罩（灰，ER≤0.2，隨ER顯示）" },
   { key: "chop", label: "CHOP 盤整指數(14)（副圖，門檻50，顯示口徑）" },
@@ -984,6 +986,7 @@ export function App() {
     maMax510: false,
     maMin510: false,
     maRatio: false,
+    slope: false,
     er: false,
     // ER盤整遮罩 sub-toggle defaults on so the <=0.2 gray chop mask
     // comes with the ER indicator; it only paints while `er` is on.
@@ -2794,12 +2797,41 @@ export function App() {
                 MIN(MA5,MA10) {indicators.maMin510[readoutIdx]?.toFixed(0)}
               </span>
             )}
-            {toggles.maRatio && indicators.maRatioPct[readoutIdx] != null && (
+            {toggles.maRatio && indicators.maRatioMinus1[readoutIdx] != null && (
               <span className="text-[#38bdf8]">
-                MAXMA/MINMA +{indicators.maRatioPct[readoutIdx]?.toFixed(2)}%（比值{" "}
-                {(1 + (indicators.maRatioPct[readoutIdx] ?? 0) / 100).toFixed(4)}）
+                MAXMA/MINMA-1 {indicators.maRatioMinus1[readoutIdx]?.toFixed(4)}
               </span>
             )}
+            {toggles.slope &&
+              (indicators.maMaxSlope[readoutIdx] != null &&
+              indicators.maMinSlope[readoutIdx] != null ? (
+                <span>
+                  <span className="text-[#ff7a1a]">
+                    斜率(5) MAXMA {fmtSlopePct(indicators.maMaxSlope[readoutIdx] ?? 0)}
+                  </span>{" "}
+                  <span className="text-[#22d3ee]">
+                    MINMA {fmtSlopePct(indicators.maMinSlope[readoutIdx] ?? 0)}
+                  </span>{" "}
+                  <span
+                    className={
+                      (indicators.maMaxSlope[readoutIdx] ?? 0) > 0 &&
+                      (indicators.maMinSlope[readoutIdx] ?? 0) > 0
+                        ? "text-[#f23645]"
+                        : "text-[#7d8aa0]"
+                    }
+                  >
+                    {(indicators.maMaxSlope[readoutIdx] ?? 0) > 0 &&
+                    (indicators.maMinSlope[readoutIdx] ?? 0) > 0
+                      ? "（兩線>0 上彎）"
+                      : (indicators.maMaxSlope[readoutIdx] ?? 0) < 0 &&
+                          (indicators.maMinSlope[readoutIdx] ?? 0) < 0
+                        ? "（兩線<0 下彎）"
+                        : "（未同步上彎）"}
+                  </span>
+                </span>
+              ) : (
+                <span className="text-[#ff7a1a]">斜率(5) —（暖身不足，需25根K）</span>
+              ))}
             {toggles.er &&
               (indicators.er20[readoutIdx] != null ? (
                 <span className="text-[#fbbf24]">

@@ -3,7 +3,8 @@
 匯出日期：2026-12-15（Asia/Taipei）
 版本現況：策略一／二切換 ＋ ER 遮罩 ＋ 策略二組合遮罩（ER＋CHOP＋重疊）＋
 策略一＋ER 停損300（預設出場）＋ 全期回測對照面板 16 列統一真實逐 tick ＋
-更新資料按鈕修復 ＋ 增量匯入（只補新增）＋ MAXMA／MINMA ＋ VWAP ＋
+更新資料按鈕修復 ＋ 增量匯入（只補新增）＋ MAXMA／MINMA ＋
+MAXMA／MINMA−1 ＋ 斜率指標 ＋ VWAP ＋
 ER／CHOP／量比／TTM Squeeze／重疊率指標 ＋ 逐 tick 預算
 
 台指期（TX）近月連續合約看盤與逐筆回測介面。資料來自使用者提供的公開
@@ -26,7 +27,9 @@ Google Drive 資料夾 TaifexRPT（每日 `Daily_YYYY_MM_DD.zip` 逐筆成交檔
 - 指標（各自獨立開關、預設關閉）：MA5、MA10、MA20、
   MAX(MA5,MA10,MA20)、MIN(MA5,MA10,MA20)（MAXMA／MINMA）、
   MAX(MA5,MA10)（洋紅點線）、MIN(MA5,MA10)（萊姆綠點線）、
-  MAXMA／MINMA 比值副圖、VWAP、布林(20,2)、VuManChu Swing、
+  MAXMA／MINMA−1 副圖（小數顯示，如 0.0380；趨近 0 為均線收斂盤整、
+  變大為帶寬擴大趨勢）、斜率 MAXMA／MINMA(5) 副圖（各以
+  （本根−5根前）÷5根前÷5 以 %/根顯示，兩線 >0 上彎、<0 下彎）、VWAP、布林(20,2)、VuManChu Swing、
   KD(9,3,3)、RSI(14)、MACD(12,26,9)、分型（頂/底）、
   日K分型遮罩（底粉紅／頂粉綠）、日K星號分型遮罩、
   ER20 效率比（副圖＋0.2 門檻線，ER≤0.2 盤整區在 K 棒主圖
@@ -145,5 +148,6 @@ Drizzle migrations（`code/drizzle/` 0001～0005）。
 ## 驗證參考值
 
 - 2026-12-11 日K：MA5 38,415、MA10 39,875、MA20 39,765；
-  MAX(MA5,MA10) 39,875、MIN(MA5,MA10) 38,415
-- 單元測試：`bun test`（共 130 項全過）
+  MAX(MA5,MA10) 39,875、MIN(MA5,MA10) 38,415；
+  MAXMA／MINMA−1 0.0380；斜率(5) MAXMA −0.706%/根、MINMA −0.781%/根（兩線下彎）
+- 單元測試：`bun test`（共 134 項全過）

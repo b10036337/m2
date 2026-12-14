@@ -4,7 +4,7 @@
     "platform_version": 33,
     "runtime": "typescript",
     "slug": "tai-zhi-qi-tradovate-kan-pan-jie-mian",
-    "version_note": "策略一/二 + ER 遮罩 + 策略二組合遮罩 + 策略一+ER停損300（預設出場）+ 全期回測對照面板16列統一真實逐tick + 更新資料按鈕修復 + 增量匯入（只補新增）+ MAXMA/MINMA + VWAP + ER/CHOP/量比/TTM/重疊指標 + 逐tick預算（2026-12-15 最新版）"
+    "version_note": "策略一/二 + ER 遮罩 + 策略二組合遮罩 + 策略一+ER停損300（預設出場）+ 全期回測對照面板16列統一真實逐tick + 更新資料按鈕修復 + 增量匯入（只補新增）+ MAXMA/MINMA + MAXMA/MINMA-1 + 斜率指標 + VWAP + ER/CHOP/量比/TTM/重疊指標 + 逐tick預算（2026-12-15 最新版）"
   },
   "catalog_status": {
     "earliest": "2011-01-03",
@@ -427,9 +427,12 @@
       "ma10": 39875,
       "ma20": 39765,
       "ma5": 38415,
+      "ma_max_slope_pct_per_bar": -0.706,
+      "ma_min_slope_pct_per_bar": -0.781,
+      "ma_ratio_minus1": 0.038,
       "max_ma5_ma10": 39875,
       "min_ma5_ma10": 38415
     },
-    "unit_tests": "bun test: 130 pass（indicators + strategy + chart）"
+    "unit_tests": "bun test: 134 pass（indicators + strategy + chart）"
   }
 }
