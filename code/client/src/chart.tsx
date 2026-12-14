@@ -1,11 +1,17 @@
 import { useEffect, useMemo, useRef } from "react";
 import {
+  CHOP_CHOPPY_LEVEL,
+  CHOP_THRESHOLD,
+  CHOP_TRENDING_LEVEL,
+  OVERLAP_THRESHOLD,
+  VOL_DRYUP_THRESHOLD,
   dailyFractalMaskAt,
+  ER_TREND_THRESHOLD,
   type Bar,
   type DailyFractalMaskSegment,
   type IndicatorSet,
   type Series,
-} from "./indicators";
+} from "../../server/src/indicators";
 
 export interface Toggles {
   ma5: boolean;
@@ -15,6 +21,27 @@ export interface Toggles {
   maMin: boolean;
   maMax510: boolean;
   maMin510: boolean;
+  /** MAXMA/MINMA ratio deviation sub-pane （盤整 vs 趨勢）. */
+  maRatio: boolean;
+  /** Session VWAP main-chart line, reset per trading day. */
+  vwap: boolean;
+  /** Kaufman ER20 efficiency-ratio sub-pane with the 0.2 threshold line. */
+  er: boolean;
+  /**
+   * ER盤整遮罩（灰）: ER <= 0.2 chop mask on the main chart (gray bands;
+   * ER > 0.2 trend bars stay unshaded). Sub-toggle of `er`: defaults on
+   * so the mask comes with the ER indicator, can be unchecked to keep
+   * only the sub-pane; has no effect while `er` is off.
+   */
+  erMask: boolean;
+  /** Choppiness Index CHOP(14) sub-pane, 0-100, threshold 50 (61.8/38.2 faint refs). */
+  chop: boolean;
+  /** Volume Dry-up ratio sub-pane (this bar / previous-20 avg, <0.7 量縮）. */
+  volDry: boolean;
+  /** TTM Squeeze sub-pane: momentum histogram + squeeze dots. */
+  ttm: boolean;
+  /** 5-bar average overlap-rate sub-pane, >= 0.6 盤整. */
+  overlap: boolean;
   boll: boolean;
   vmc: boolean;
   fractal: boolean;
@@ -115,6 +142,23 @@ const COLORS = {
   // enough that candle up/down colors stay readable on the dark bg.
   maskPink: "rgba(255,92,138,0.16)",
   maskGreen: "rgba(61,220,151,0.14)",
+  // VWAP: near-white solid line, distinct from every MA color.
+  vwap: "#e8edf5",
+  // MAXMA/MINMA ratio deviation sub-pane.
+  maRatio: "#38bdf8",
+  // ER20 efficiency ratio: amber line + bright translucent gray chop
+  // mask (ER <= 0.2 盤整； ER > 0.2 trend bars unshaded), distinct from
+  // the fractal mask's pink/green so both masks can show at once (the
+  // gray tint stacks over pink/green). Brightened per user request so
+  // the chop bands read clearly on the dark background; candles and
+  // lines are drawn after the mask, so they stay fully visible.
+  er: "#fbbf24",
+  erMask: "rgba(203,213,225,0.34)",
+  // CHOP(14): teal line, distinct from ER amber and RSI purple.
+  chop: "#2dd4bf",
+  // Volume Dry-up ratio / overlap rate sub-pane lines.
+  volDry: "#e879f9",
+  overlap: "#fb7185",
   kdK: "#f5c542",
   kdD: "#42a5f5",
   rsi: "#ab7df8",
@@ -331,10 +375,19 @@ function drawChart(canvas: HTMLCanvasElement, wrap: HTMLDivElement, p: Props) {
   const timeH = 20;
   const plotW = width - axisW;
   const plotH = height - timeH;
-  const subPanes: ("kd" | "rsi" | "macd")[] = [];
+  const subPanes: (
+    | "kd" | "rsi" | "macd" | "maRatio" | "er" | "chop"
+    | "volDry" | "ttm" | "overlap"
+  )[] = [];
   if (p.toggles.kd) subPanes.push("kd");
   if (p.toggles.rsi) subPanes.push("rsi");
   if (p.toggles.macd) subPanes.push("macd");
+  if (p.toggles.maRatio) subPanes.push("maRatio");
+  if (p.toggles.er) subPanes.push("er");
+  if (p.toggles.chop) subPanes.push("chop");
+  if (p.toggles.volDry) subPanes.push("volDry");
+  if (p.toggles.ttm) subPanes.push("ttm");
+  if (p.toggles.overlap) subPanes.push("overlap");
   // Sub-panes grow with the taller chart but are capped so the price pane
   // keeps most of the extra height.
   const subH =
@@ -359,6 +412,15 @@ function drawChart(canvas: HTMLCanvasElement, wrap: HTMLDivElement, p: Props) {
     drawDailyFractalMask(ctx, bars, p.dailyMaskSegments, iStart, iEnd, x, bw, plotW, mainH);
   }
 
+  // ER <= 0.2 chop mask (main price pane only, gray), drawn after the
+  // fractal mask so the gray tint stacks over pink/green when both are on.
+  // Per-bar from this timeframe's ER20; warm-up bars (null) never shade,
+  // and only revealed bar slots are painted, so tick replay's forming
+  // bar shades by its live ER and no future bar can leak in.
+  if (p.toggles.er && p.toggles.erMask) {
+    drawErMask(ctx, p.indicators.er20, iStart, iEnd, x, bw, plotW, mainH);
+  }
+
   // Price range.
   let pMin = Infinity;
   let pMax = -Infinity;
@@ -381,6 +443,7 @@ function drawChart(canvas: HTMLCanvasElement, wrap: HTMLDivElement, p: Props) {
     if (p.toggles.maMin) consider(p.indicators.maMin[i]);
     if (p.toggles.maMax510) consider(p.indicators.maMax510[i]);
     if (p.toggles.maMin510) consider(p.indicators.maMin510[i]);
+    if (p.toggles.vwap) consider(p.indicators.vwap[i]);
     if (p.toggles.boll) {
       consider(p.indicators.boll.upper[i]);
       consider(p.indicators.boll.lower[i]);
@@ -530,6 +593,45 @@ function drawChart(canvas: HTMLCanvasElement, wrap: HTMLDivElement, p: Props) {
       dash: [2, 3],
       width: 1.8,
     });
+  }
+  // Session VWAP: intraday line breaks at each trading-day reset
+  // (night + day session accumulate together); on daily bars each bar
+  // is its own session, so draw that day's VWAP as a dot joined by a
+  // line. The forming bar's value moves with played ticks in replay.
+  if (p.toggles.vwap) {
+    ctx.strokeStyle = COLORS.vwap;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    let started = false;
+    for (let i = iStart; i <= iEnd; i++) {
+      const v = p.indicators.vwap[i];
+      const bar = bars[i];
+      if (v === null || v === undefined || !bar) {
+        started = false;
+        continue;
+      }
+      if (started && p.tf !== "1d" && bars[i - 1]?.day !== bar.day) {
+        started = false;
+      }
+      if (!started) {
+        ctx.moveTo(x(i), y(v));
+        started = true;
+      } else {
+        ctx.lineTo(x(i), y(v));
+      }
+    }
+    ctx.stroke();
+    ctx.lineWidth = 1;
+    if (p.tf === "1d") {
+      ctx.fillStyle = COLORS.vwap;
+      for (let i = iStart; i <= iEnd; i++) {
+        const v = p.indicators.vwap[i];
+        if (v === null || v === undefined) continue;
+        ctx.beginPath();
+        ctx.arc(x(i), y(v), 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
   }
 
   // VuManChu Buy/Sell labels.
@@ -681,7 +783,7 @@ function drawChart(canvas: HTMLCanvasElement, wrap: HTMLDivElement, p: Props) {
   // Sub-panes.
   let paneTop = mainH;
   for (const pane of subPanes) {
-    drawSubPane(ctx, p, pane, paneTop, subH, plotW, iStart, iEnd, x);
+    drawSubPane(ctx, p, pane, paneTop, subH, plotW, iStart, iEnd, x, bw);
     paneTop += subH;
   }
 
@@ -725,13 +827,16 @@ function drawChart(canvas: HTMLCanvasElement, wrap: HTMLDivElement, p: Props) {
 function drawSubPane(
   ctx: CanvasRenderingContext2D,
   p: Props,
-  pane: "kd" | "rsi" | "macd",
+  pane:
+    | "kd" | "rsi" | "macd" | "maRatio" | "er" | "chop"
+    | "volDry" | "ttm" | "overlap",
   top: number,
   height: number,
   plotW: number,
   iStart: number,
   iEnd: number,
   x: (i: number) => number,
+  bw: number,
 ) {
   ctx.strokeStyle = COLORS.grid;
   ctx.beginPath();
@@ -770,6 +875,322 @@ function drawSubPane(
     return;
   }
 
+  if (pane === "chop") {
+    // Choppiness Index CHOP(14), fixed 0-100 scale. The user's
+    // verdict threshold is 50: CHOP < 50 trending （趨勢）, >= 50
+    // choppy/sideways （盤整） — drawn as the main dashed line with a
+    // faint chop-zone tint above it. 61.8 / 38.2 stay as faint
+    // reference lines.
+    const y = (v: number) => top + ((100 - v) / 100) * height;
+    ctx.fillStyle = "rgba(203,213,225,0.10)";
+    ctx.fillRect(0, y(100), plotW, y(CHOP_THRESHOLD) - y(100));
+    // Axis labels are offset (61.8 above its line, 50 centered, 38.2
+    // below) so the three close levels never overprint in a short pane.
+    for (const level of [CHOP_CHOPPY_LEVEL, CHOP_TRENDING_LEVEL]) {
+      ctx.strokeStyle = hexA(COLORS.chop, 0.28);
+      ctx.setLineDash([2, 4]);
+      ctx.beginPath();
+      ctx.moveTo(0, y(level));
+      ctx.lineTo(plotW, y(level));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = COLORS.axisText;
+      ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText(
+        level.toFixed(1),
+        plotW + 6,
+        y(level) + (level > CHOP_THRESHOLD ? -2 : 9),
+      );
+      ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    }
+    ctx.strokeStyle = hexA(COLORS.chop, 0.9);
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, y(CHOP_THRESHOLD));
+    ctx.lineTo(plotW, y(CHOP_THRESHOLD));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = COLORS.chop;
+    ctx.fillText(String(CHOP_THRESHOLD), plotW + 6, y(CHOP_THRESHOLD) + 3);
+    drawLine(ctx, p.indicators.chop14, iStart, iEnd, x, y, COLORS.chop, {
+      width: 1.5,
+    });
+    const lv = p.indicators.chop14[legendIdx];
+    ctx.fillStyle = COLORS.chop;
+    ctx.fillText(
+      lv === null || lv === undefined
+        ? "CHOP(14) —（暖身不足，需14根K）"
+        : `CHOP(14) ${lv.toFixed(1)}（${
+            lv >= CHOP_THRESHOLD ? "≥50 盤整" : "<50 趨勢"
+          }）`,
+      6,
+      top + 10,
+    );
+    return;
+  }
+
+  if (pane === "volDry") {
+    // Volume Dry-up ratio: this bar's volume / previous-20 average.
+    // Dashed 0.7 line; bars below it （量縮） get a dot on the line.
+    let maxV = 1.4;
+    for (let i = iStart; i <= iEnd; i++) {
+      const v = p.indicators.volRatio[i];
+      if (v !== null && v !== undefined && v > maxV) maxV = v;
+    }
+    const topV = maxV * 1.1;
+    const y = (v: number) => top + height - 4 - (v / topV) * (height - 14);
+    ctx.strokeStyle = hexA(COLORS.volDry, 0.8);
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, y(VOL_DRYUP_THRESHOLD));
+    ctx.lineTo(plotW, y(VOL_DRYUP_THRESHOLD));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = COLORS.axisText;
+    ctx.fillText(VOL_DRYUP_THRESHOLD.toFixed(1), plotW + 6, y(VOL_DRYUP_THRESHOLD) + 3);
+    ctx.fillText("1.0", plotW + 6, y(1) + 3);
+    drawLine(ctx, p.indicators.volRatio, iStart, iEnd, x, y, COLORS.volDry, {
+      width: 1.5,
+    });
+    ctx.fillStyle = "#fbbf24";
+    for (let i = iStart; i <= iEnd; i++) {
+      const v = p.indicators.volRatio[i];
+      if (v === null || v === undefined || v >= VOL_DRYUP_THRESHOLD) continue;
+      ctx.beginPath();
+      ctx.arc(x(i), y(v), 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const lv = p.indicators.volRatio[legendIdx];
+    ctx.fillStyle = COLORS.volDry;
+    ctx.fillText(
+      lv === null || lv === undefined
+        ? "量比(20) —（暖身不足，需21根K）"
+        : `量比(20) ${lv.toFixed(2)}（${lv < VOL_DRYUP_THRESHOLD ? "<0.7 量縮" : "≥0.7 正常"}）`,
+      6,
+      top + 10,
+    );
+    return;
+  }
+
+  if (pane === "ttm") {
+    // TTM Squeeze: momentum histogram (LazyBear colors: rising above
+    // zero lime, falling above zero green, falling below zero red,
+    // rising below zero maroon) with squeeze dots on the zero line —
+    // amber = squeeze ON (BB inside KC), gray = OFF (BB outside KC),
+    // blue = in between.
+    let maxAbs = 0;
+    for (let i = iStart; i <= iEnd; i++) {
+      const v = p.indicators.ttm.momentum[i];
+      if (v !== null && v !== undefined && Math.abs(v) > maxAbs) maxAbs = Math.abs(v);
+    }
+    if (maxAbs === 0) maxAbs = 1;
+    const y = (v: number) =>
+      top + height / 2 - (v / maxAbs) * (height / 2 - 6);
+    ctx.strokeStyle = "#232c3a";
+    ctx.beginPath();
+    ctx.moveTo(0, y(0));
+    ctx.lineTo(plotW, y(0));
+    ctx.stroke();
+    const barW = Math.max(1, Math.min(bw * 0.7, 8));
+    for (let i = iStart; i <= iEnd; i++) {
+      const v = p.indicators.ttm.momentum[i];
+      if (v === null || v === undefined) continue;
+      const prev = i > 0 ? p.indicators.ttm.momentum[i - 1] : null;
+      const rising = prev === null || prev === undefined || v >= prev;
+      ctx.fillStyle =
+        v >= 0 ? (rising ? "#a3e635" : "#089981") : rising ? "#7f1d2d" : "#f23645";
+      const y0 = y(0);
+      const y1 = y(v);
+      ctx.fillRect(x(i) - barW / 2, Math.min(y0, y1), barW, Math.max(1, Math.abs(y1 - y0)));
+    }
+    for (let i = iStart; i <= iEnd; i++) {
+      const state = p.indicators.ttm.squeeze[i];
+      if (!state) continue;
+      ctx.fillStyle =
+        state === "on" ? "#fbbf24" : state === "off" ? "#7d8aa0" : "#38bdf8";
+      ctx.beginPath();
+      ctx.arc(x(i), y(0), 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const lv = p.indicators.ttm.momentum[legendIdx];
+    const state = p.indicators.ttm.squeeze[legendIdx];
+    ctx.fillStyle = "#d6deeb";
+    ctx.fillText(
+      state
+        ? `TTM Squeeze ${state === "on" ? "ON（壓縮）" : state === "off" ? "OFF（釋放）" : "無"} · 動量 ${
+            lv === null || lv === undefined ? "—" : lv.toFixed(0)
+          }`
+        : "TTM Squeeze —（暖身不足，需20根K）",
+      6,
+      top + 10,
+    );
+    return;
+  }
+
+  if (pane === "overlap") {
+    // 5-bar average overlap rate, fixed 0-1 scale: >= 0.6 bars mostly
+    // cover each other （盤整）, shaded above the dashed threshold.
+    const y = (v: number) => top + height - 4 - v * (height - 14);
+    ctx.fillStyle = "rgba(251,113,133,0.12)";
+    ctx.fillRect(0, y(1), plotW, y(OVERLAP_THRESHOLD) - y(1));
+    ctx.strokeStyle = hexA(COLORS.overlap, 0.85);
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, y(OVERLAP_THRESHOLD));
+    ctx.lineTo(plotW, y(OVERLAP_THRESHOLD));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = COLORS.axisText;
+    ctx.fillText(OVERLAP_THRESHOLD.toFixed(1), plotW + 6, y(OVERLAP_THRESHOLD) + 3);
+    drawLine(ctx, p.indicators.overlap5, iStart, iEnd, x, y, COLORS.overlap, {
+      width: 1.5,
+    });
+    const lv = p.indicators.overlap5[legendIdx];
+    ctx.fillStyle = COLORS.overlap;
+    ctx.fillText(
+      lv === null || lv === undefined
+        ? "重疊率(5) —（暖身不足，需5根K）"
+        : `重疊率(5) ${lv.toFixed(2)}（${lv >= OVERLAP_THRESHOLD ? "≥0.6 盤整" : "<0.6 非盤整"}）`,
+      6,
+      top + 10,
+    );
+    return;
+  }
+
+  if (pane === "maRatio") {
+    // MAXMA/MINMA deviation %: always >= 0, autoscaled to the visible
+    // window with a zero baseline (near zero = MAs bunched / 盤整，
+    // rising = spreading / 趨勢）.
+    let maxV = 0;
+    for (let i = iStart; i <= iEnd; i++) {
+      const v = p.indicators.maRatioPct[i];
+      if (v !== null && v !== undefined && v > maxV) maxV = v;
+    }
+    const topV = Math.max(0.5, maxV * 1.15);
+    const y = (v: number) => top + height - 4 - (v / topV) * (height - 14);
+    const step = niceStep(topV, 3);
+    ctx.strokeStyle = "#232c3a";
+    ctx.fillStyle = COLORS.axisText;
+    for (let v = 0; v <= topV; v += step) {
+      ctx.beginPath();
+      ctx.moveTo(0, y(v));
+      ctx.lineTo(plotW, y(v));
+      ctx.stroke();
+      ctx.fillText(`${v.toFixed(step < 1 ? 1 : 0)}%`, plotW + 6, y(v));
+    }
+    // Area fill toward zero, then the line.
+    ctx.beginPath();
+    let started = false;
+    let firstX = 0;
+    let lastX = 0;
+    for (let i = iStart; i <= iEnd; i++) {
+      const v = p.indicators.maRatioPct[i];
+      if (v === null || v === undefined) continue;
+      if (!started) {
+        ctx.moveTo(x(i), y(v));
+        firstX = x(i);
+        started = true;
+      } else {
+        ctx.lineTo(x(i), y(v));
+      }
+      lastX = x(i);
+    }
+    if (started) {
+      ctx.lineTo(lastX, y(0));
+      ctx.lineTo(firstX, y(0));
+      ctx.closePath();
+      ctx.fillStyle = hexA(COLORS.maRatio, 0.14);
+      ctx.fill();
+    }
+    drawLine(ctx, p.indicators.maRatioPct, iStart, iEnd, x, y, COLORS.maRatio, {
+      width: 1.5,
+    });
+    const lv = p.indicators.maRatioPct[legendIdx];
+    ctx.fillStyle = COLORS.maRatio;
+    ctx.fillText(
+      lv === null || lv === undefined
+        ? "MAXMA/MINMA —（MA 暖身不足）"
+        : `MAXMA/MINMA +${lv.toFixed(2)}%（比值 ${(1 + lv / 100).toFixed(4)}）`,
+      6,
+      top + 10,
+    );
+    return;
+  }
+
+  if (pane === "er") {
+    // Kaufman ER20 (0..1): autoscaled to the visible window but always
+    // showing the 0.2 trend threshold; gridlines every 0.2. The chop
+    // region at/below the threshold is faintly shaded gray (same tint
+    // as the main-chart ER盤整遮罩） and the threshold itself is a
+    // dashed amber line.
+    let maxV = 0;
+    for (let i = iStart; i <= iEnd; i++) {
+      const v = p.indicators.er20[i];
+      if (v !== null && v !== undefined && v > maxV) maxV = v;
+    }
+    const topV = Math.min(1, Math.max(0.4, maxV * 1.15));
+    const y = (v: number) => top + height - 4 - (v / topV) * (height - 14);
+    // Chop-zone shading at/below the threshold (gray, matching the
+    // main-chart mask); the trend region above stays unshaded.
+    ctx.fillStyle = COLORS.erMask;
+    ctx.fillRect(0, y(ER_TREND_THRESHOLD), plotW, y(0) - y(ER_TREND_THRESHOLD));
+    ctx.strokeStyle = "#232c3a";
+    ctx.fillStyle = COLORS.axisText;
+    for (let v = 0; v <= topV + 1e-9; v += 0.2) {
+      if (Math.abs(v - ER_TREND_THRESHOLD) < 1e-9) continue;
+      ctx.beginPath();
+      ctx.moveTo(0, y(v));
+      ctx.lineTo(plotW, y(v));
+      ctx.stroke();
+      ctx.fillText(v.toFixed(1), plotW + 6, y(v));
+    }
+    // 0.2 threshold: dashed amber line + axis label.
+    ctx.strokeStyle = hexA(COLORS.er, 0.85);
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, y(ER_TREND_THRESHOLD));
+    ctx.lineTo(plotW, y(ER_TREND_THRESHOLD));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = COLORS.er;
+    ctx.fillText(ER_TREND_THRESHOLD.toFixed(1), plotW + 6, y(ER_TREND_THRESHOLD));
+    // Area fill toward zero, then the ER line (breaks at warm-up nulls).
+    ctx.beginPath();
+    let started = false;
+    let firstX = 0;
+    let lastX = 0;
+    for (let i = iStart; i <= iEnd; i++) {
+      const v = p.indicators.er20[i];
+      if (v === null || v === undefined) continue;
+      if (!started) {
+        ctx.moveTo(x(i), y(v));
+        firstX = x(i);
+        started = true;
+      } else {
+        ctx.lineTo(x(i), y(v));
+      }
+      lastX = x(i);
+    }
+    if (started) {
+      ctx.lineTo(lastX, y(0));
+      ctx.lineTo(firstX, y(0));
+      ctx.closePath();
+      ctx.fillStyle = hexA(COLORS.er, 0.14);
+      ctx.fill();
+    }
+    drawLine(ctx, p.indicators.er20, iStart, iEnd, x, y, COLORS.er, { width: 1.5 });
+    const lv = p.indicators.er20[legendIdx];
+    ctx.fillStyle = COLORS.er;
+    ctx.fillText(
+      lv === null || lv === undefined
+        ? "ER20 —（暖身不足，需21根K）"
+        : `ER20 ${lv.toFixed(3)}（${lv > ER_TREND_THRESHOLD ? ">0.2 趨勢" : "≤0.2 盤整"}）`,
+      6,
+      top + 10,
+    );
+    return;
+  }
+
   // MACD
   let maxAbs = 0;
   for (let i = iStart; i <= iEnd; i++) {
@@ -785,7 +1206,6 @@ function drawSubPane(
   ctx.moveTo(0, y(0));
   ctx.lineTo(plotW, y(0));
   ctx.stroke();
-  const bw = plotW / p.view.count;
   const bodyW = Math.max(1, Math.min(10, bw * 0.6));
   for (let i = iStart; i <= iEnd; i++) {
     const v = p.indicators.macd.hist[i];
@@ -841,6 +1261,43 @@ function drawDailyFractalMask(
       runStart = color === null ? null : i;
       runColor = color;
     }
+  }
+  flush(iEnd);
+}
+
+/**
+ * ER盤整遮罩（灰）: one translucent gray band per run of bars whose ER20
+ * (this timeframe's closes, forming bar included) is at or below the
+ * 0.2 threshold （盤整）. Warm-up bars (null ER) and trend bars
+ * (ER > 0.2) stay unshaded. Stacks over the daily-fractal pink/green
+ * mask when both are on; only revealed bar slots are painted.
+ */
+function drawErMask(
+  ctx: CanvasRenderingContext2D,
+  er20: Series,
+  iStart: number,
+  iEnd: number,
+  x: (i: number) => number,
+  bw: number,
+  plotW: number,
+  height: number,
+) {
+  let runStart: number | null = null;
+  const flush = (end: number) => {
+    if (runStart === null) return;
+    const x0 = Math.max(0, x(runStart) - bw / 2);
+    const x1 = Math.min(plotW, x(end) + bw / 2);
+    if (x1 > x0) {
+      ctx.fillStyle = COLORS.erMask;
+      ctx.fillRect(x0, 0, x1 - x0, height);
+    }
+    runStart = null;
+  };
+  for (let i = iStart; i <= iEnd; i++) {
+    const v = er20[i];
+    const chop = v !== null && v !== undefined && v <= ER_TREND_THRESHOLD;
+    if (chop && runStart === null) runStart = i;
+    if (!chop && runStart !== null) flush(i - 1);
   }
   flush(iEnd);
 }
@@ -1029,6 +1486,12 @@ interface EquityProps {
   tf: Tf;
   /** Strategy trades are being recomputed (seek / TF switch): curve redraws after. */
   computing?: boolean;
+  /**
+   * Partial tick-precompute cap: bars after this bucket keep the capped
+   * value (realized + floating at the cap day's close, passed as
+   * currentPrice) instead of marking across the uncomputed period.
+   */
+  capBucketS?: number | null;
 }
 
 // TX 每點 NT$200, 1 口 (same as the trade list; before fees/tax).
@@ -1071,6 +1534,7 @@ function buildEquityModel(
   bars: Bar[],
   trades: EquityTrade[],
   currentPrice: number | null,
+  capBucketS: number | null = null,
 ): EquityModel {
   const exits: { bucketS: number; pnl: number }[] = [];
   // Realized cumulative before each trade (trades are chronological and
@@ -1144,6 +1608,24 @@ function buildEquityModel(
     }
   }
 
+  // Partial-precompute cap: beyond the cap bucket the curve stays at
+  // the capped total (realized + floating at the cap close) and no
+  // holding shading extends into the uncomputed period.
+  if (capBucketS !== null) {
+    const capFloating =
+      open !== null && currentPrice !== null
+        ? (currentPrice - open.entryPrice) * (open.side === "short" ? -1 : 1)
+        : 0;
+    const capValue = realizedTotal + capFloating;
+    for (let i = 0; i < bars.length; i++) {
+      const bar = bars[i];
+      if (bar && bar.s > capBucketS) {
+        mtm[i] = capValue;
+        holding[i] = false;
+      }
+    }
+  }
+
   // Holding spans in bar-index space for shading (entry..exit inclusive;
   // the open span runs to the last revealed bar, never into the future).
   const lowerBound = (bucketS: number): number => {
@@ -1162,7 +1644,11 @@ function buildEquityModel(
   for (const t of trades) {
     const isOpen = t.exitBucketS === null;
     const start = lowerBound(t.entryBucketS);
-    const end = isOpen ? lastIdx : upperBound(t.exitBucketS ?? t.entryBucketS);
+    const end = isOpen
+      ? capBucketS !== null
+        ? Math.min(lastIdx, upperBound(capBucketS))
+        : lastIdx
+      : upperBound(t.exitBucketS ?? t.entryBucketS);
     if (start > lastIdx || end < 0 || end < start) continue;
     const clippedStart = Math.max(0, start);
     const clippedEnd = Math.min(lastIdx, end);
@@ -1214,9 +1700,9 @@ export function EquityChart(props: EquityProps) {
     () =>
       props.series.map((s) => ({
         series: s,
-        model: buildEquityModel(props.bars, s.trades, props.currentPrice),
+        model: buildEquityModel(props.bars, s.trades, props.currentPrice, props.capBucketS ?? null),
       })),
-    [props.bars, props.series, props.currentPrice],
+    [props.bars, props.series, props.currentPrice, props.capBucketS],
   );
   const modelsRef = useRef(models);
   modelsRef.current = models;

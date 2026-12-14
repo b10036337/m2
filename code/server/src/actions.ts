@@ -14,11 +14,39 @@
 // getDayTicks re-downloads and re-parses one trading day's .rpt on demand
 // (same TX near-month filter / night-session attribution as bar import) and
 // returns compact column arrays; a small in-memory cache keeps recent days.
+//
+// Live daily mode strategy trades are also tick-judged （站上/跌破以 TICK
+// 判定，not bar closes): precomputeStrategyTicks walks every imported
+// trading day's ticks in order, running all four strategy combinations
+// (variant 1/2 x ER mask off/on, daily MA; the ER mask is long-only
+// with entries gated on the previous trading day's daily ER20 > 0.2)
+// with the exact simulator
+// the client uses for backtest replay, and stores the trades plus a
+// resumable checkpoint. It is chunked like the import (time budget per
+// call, parallel download prefetch, sequential simulation) and driven
+// entirely server-side: a post-submit call starts it and an interval
+// schedule keeps calling it until it reaches the latest trading day
+// (then each new trading day appends from the checkpoint) — opening
+// the page never drives it; the client only polls progress. Live
+// intraday timeframes keep the bar-close simulation and are labeled
+// 收盤模擬 in the UI.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { and, asc, count, desc, eq, gt, gte, inArray, lte, max, min, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
+import type { Bar } from "./indicators";
+import {
+  applyErMaskedStrategyTick,
+  applyStrategyTick,
+  createErMaskedStrategyState,
+  createStrategyState,
+  makePrevDayErLookup,
+  type ErMaskedStrategyState,
+  type StrategyState,
+  type StrategyVariant,
+  type Trade,
+} from "./strategy";
 
 const ROOT_FOLDER_ID = "1mLvxQdqEQUty9EOeUQ33BoQcqxToM-SE";
 const UA = "Mozilla/5.0 (compatible; TXChart/1.0)";
@@ -192,6 +220,111 @@ const dayTicksCache = new Map<string, DayTicks>();
 // workers yield before starting a new file while a tick fetch is active.
 let tickFetchesActive = 0;
 const importAbortControllers = new Set<AbortController>();
+
+// Precomputed tick strategy trade, shaped exactly like the client's
+// Trade (strategy.ts) so live daily mode renders it through the same
+// markers/list/summary code as backtest replay.
+const strategyTradeSchema = z.object({
+  id: z.number(),
+  entryTs: z.number(),
+  entryDay: z.string(),
+  entryPrice: z.number(),
+  entryBucketS: z.number(),
+  entryThreshold: z.number(),
+  side: z.enum(["long", "short"]),
+  entryEr: z.number().nullable(),
+  exitTs: z.number().nullable(),
+  exitDay: z.string().nullable(),
+  exitPrice: z.number().nullable(),
+  exitBucketS: z.number().nullable(),
+  exitThreshold: z.number().nullable(),
+  exitReason: z.enum(["signal"]).nullable(),
+});
+
+const strategyProgressSchema = z.object({
+  /** Last trading day fully simulated, null before the first chunk. */
+  computedThroughDay: z.string().nullable(),
+  /** Daily close on computedThroughDay (partial-result mark price). */
+  computedThroughClose: z.number().nullable(),
+  /** Bar key (s) of computedThroughDay's daily bar. */
+  computedThroughBucketS: z.number().nullable(),
+  computedDays: z.number(),
+  totalDays: z.number(),
+  firstDay: z.string().nullable(),
+  lastDay: z.string().nullable(),
+  done: z.boolean(),
+});
+type StrategyProgress = z.infer<typeof strategyProgressSchema>;
+
+function toStrategyTrade(
+  row: typeof schema.strategyTickTrades.$inferSelect,
+): Trade {
+  return {
+    id: row.tradeNo,
+    entryTs: row.entryTs,
+    entryDay: row.entryDay,
+    entryPrice: row.entryPrice,
+    entryBucketS: row.entryBucketS,
+    entryThreshold: row.entryThreshold,
+    side: row.side,
+    entryEr: row.entryEr,
+    exitTs: row.exitTs,
+    exitDay: row.exitDay,
+    exitPrice: row.exitPrice,
+    exitBucketS: row.exitBucketS,
+    exitThreshold: row.exitThreshold,
+    exitReason: row.exitReason,
+  };
+}
+
+async function readStrategyProgress(db: Db): Promise<StrategyProgress> {
+  const days = await db
+    .select({ date: schema.catalog.date })
+    .from(schema.catalog)
+    .where(eq(schema.catalog.status, "imported"))
+    .orderBy(asc(schema.catalog.date));
+  const [checkpoint] = await db
+    .select({
+      lastDay: schema.strategyTickCheckpoint.lastDay,
+      stateJson: schema.strategyTickCheckpoint.stateJson,
+    })
+    .from(schema.strategyTickCheckpoint)
+    .where(eq(schema.strategyTickCheckpoint.id, 1))
+    .limit(1);
+  const lastDay = days[days.length - 1]?.date ?? null;
+  // A checkpoint from an older strategy definition (pre-ER-mask) is
+  // stale: its trades must never be served under the ER label, and the
+  // precompute restarts from scratch on its next run. Report zero
+  // progress until then.
+  const checkpointCurrent =
+    checkpoint !== undefined && checkpointVersion(checkpoint.stateJson) === CHECKPOINT_VERSION;
+  const computedThroughDay = checkpointCurrent ? (checkpoint?.lastDay ?? null) : null;
+  const computedDays =
+    computedThroughDay === null
+      ? 0
+      : days.findIndex((d) => d.date === computedThroughDay) + 1;
+  let computedThroughClose: number | null = null;
+  let computedThroughBucketS: number | null = null;
+  if (computedThroughDay !== null) {
+    const [bar] = await db
+      .select({ s: schema.bars1d.s, c: schema.bars1d.c })
+      .from(schema.bars1d)
+      .where(eq(schema.bars1d.tradingDay, computedThroughDay))
+      .limit(1);
+    computedThroughClose = bar?.c ?? null;
+    computedThroughBucketS = bar?.s ?? null;
+  }
+  return {
+    computedThroughDay,
+    computedThroughClose,
+    computedThroughBucketS,
+    computedDays,
+    totalDays: days.length,
+    firstDay: days[0]?.date ?? null,
+    lastDay,
+    done: lastDay !== null && computedThroughDay === lastDay,
+  };
+}
 
 export const Actions = {
   getStatus: defineAction({
@@ -454,7 +587,492 @@ export const Actions = {
       return result;
     },
   }),
+
+  getStrategyTickTrades: defineAction({
+    description:
+      "回傳一般模式日K用的逐tick預算策略交易（策略一/二、ER遮罩開/關四種組合之一；ER遮罩只做多、進場需前一交易日日K ER20>0.2，站上/跌破以每一筆TICK判定）與預算進度（已算至哪個交易日/共多少交易日）。",
+    request: z.object({
+      variant: z.union([z.literal(1), z.literal(2)]),
+      masked: z.boolean(),
+    }),
+    response: z.object({
+      trades: z.array(strategyTradeSchema),
+      progress: strategyProgressSchema,
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const progress = await readStrategyProgress(db);
+      if (progress.computedThroughDay === null) {
+        // No current-version checkpoint yet (never run, or a stale
+        // pre-ER-mask checkpoint awaiting its rerun): serve no trades
+        // rather than old-definition rows.
+        return { trades: [], progress };
+      }
+      const rows = await db
+        .select()
+        .from(schema.strategyTickTrades)
+        .where(
+          and(
+            eq(schema.strategyTickTrades.variant, args.variant),
+            eq(schema.strategyTickTrades.masked, args.masked ? 1 : 0),
+          ),
+        )
+        .orderBy(asc(schema.strategyTickTrades.tradeNo));
+      return { trades: rows.map(toStrategyTrade), progress };
+    },
+  }),
+
+  precomputeStrategyTicks: defineAction({
+    description:
+      "分批預算一般模式日K的逐tick策略交易：依交易日順序下載tick，同時模擬策略一/二×ER遮罩開/關四種組合（ER遮罩只做多、進場需前一交易日日K ER20>0.2、出場照原規則）並存入資料庫，可中斷續跑（budgetMs/maxDays），新交易日自動接續；舊版（分型遮罩）預算會自動清除重跑，reset=true 亦會清除重算。",
+    request: z.object({
+      budgetMs: z.number().int().min(1000).max(540000).default(50000),
+      maxDays: z.number().int().min(1).max(5000).default(400),
+      reset: z.boolean().default(false),
+    }),
+    response: z.object({
+      processedDays: z.number(),
+      busy: z.boolean(),
+      error: z.string().nullable(),
+      progress: strategyProgressSchema,
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const result = await runStrategyPrecompute(db, args);
+      ctx.invalidateQueries();
+      return { ...result, progress: await readStrategyProgress(db) };
+    },
+  }),
 } satisfies ActionsModule;
+
+// ---------------------------------------------------------------------------
+// Tick strategy precompute (live daily mode)
+// ---------------------------------------------------------------------------
+
+interface SerializedBase {
+  prevCloses: number[];
+  sum4: number;
+  sum9: number;
+  sum19: number;
+  bucketS: number | null;
+  bucketDay: string;
+  bucketClose: number;
+  prevPrice: number | null;
+  prevMaxMa: number | null;
+  prevMinMa: number | null;
+  nextId: number;
+  open: Trade | null;
+}
+
+// Checkpoint format version. Version 2 = ER mask (long-only, entry
+// gate previous-day daily ER20 > 0.2). Version 1 (no version field)
+// was the daily-fractal pink/green mask; a stale checkpoint makes the
+// precompute clear all four combinations and rerun from the first
+// trading day, and getStrategyTickTrades serves nothing meanwhile.
+const CHECKPOINT_VERSION = 2;
+
+function checkpointVersion(stateJson: string): number {
+  try {
+    const parsed = JSON.parse(stateJson) as { version?: unknown };
+    return typeof parsed.version === "number" ? parsed.version : 1;
+  } catch {
+    return 0;
+  }
+}
+
+interface SerializedCheckpoint {
+  version: number;
+  lastDay: string | null;
+  plain1: SerializedBase;
+  plain2: SerializedBase;
+  masked1: { base: SerializedBase; erDay: string | null; entryEr: number | null };
+  masked2: { base: SerializedBase; erDay: string | null; entryEr: number | null };
+}
+
+function serializeBase(s: StrategyState): SerializedBase {
+  return {
+    prevCloses: s.prevCloses,
+    sum4: s.sum4,
+    sum9: s.sum9,
+    sum19: s.sum19,
+    bucketS: s.bucketS,
+    bucketDay: s.bucketDay,
+    bucketClose: s.bucketClose,
+    prevPrice: s.prevPrice,
+    prevMaxMa: s.prevMaxMa,
+    prevMinMa: s.prevMinMa,
+    nextId: s.nextId,
+    open: s.open,
+  };
+}
+
+function reviveBase(ser: SerializedBase): StrategyState {
+  const open = ser.open ? { ...ser.open } : null;
+  return {
+    prevCloses: [...ser.prevCloses],
+    sum4: ser.sum4,
+    sum9: ser.sum9,
+    sum19: ser.sum19,
+    bucketS: ser.bucketS,
+    bucketDay: ser.bucketDay,
+    bucketClose: ser.bucketClose,
+    prevPrice: ser.prevPrice,
+    prevMaxMa: ser.prevMaxMa,
+    prevMinMa: ser.prevMinMa,
+    // Closed trades live in the DB; in memory only the open trade (the
+    // one that can still change) is needed, as trades[0] so the
+    // simulator's open/last-trade bookkeeping stays consistent.
+    trades: open ? [open] : [],
+    open,
+    nextId: ser.nextId,
+  };
+}
+
+// ER gate for one trading day: the previous trading day's confirmed
+// daily ER20 (makePrevDayErLookup over the full daily history — a
+// day's value reads only closes through the previous trading day, so
+// no forming-bar or future data). Same lookup the client builds for
+// backtest replay and live intraday simulation.
+function makeServerErLookup(dailyBars: Bar[]): (day: string) => number | null {
+  return makePrevDayErLookup(dailyBars);
+}
+
+let strategyPrecomputeRunning = false;
+
+async function runStrategyPrecompute(
+  db: Db,
+  args: { budgetMs: number; maxDays: number; reset: boolean },
+): Promise<{ processedDays: number; busy: boolean; error: string | null }> {
+  if (strategyPrecomputeRunning) {
+    return { processedDays: 0, busy: true, error: null };
+  }
+  strategyPrecomputeRunning = true;
+  try {
+    if (args.reset) {
+      await db.batch([
+        db.delete(schema.strategyTickTrades),
+        db.delete(schema.strategyTickCheckpoint),
+      ]);
+    }
+    const catalogDays = await db
+      .select({ date: schema.catalog.date, fileId: schema.catalog.fileId })
+      .from(schema.catalog)
+      .where(eq(schema.catalog.status, "imported"))
+      .orderBy(asc(schema.catalog.date));
+    const [checkpointRow] = await db
+      .select()
+      .from(schema.strategyTickCheckpoint)
+      .where(eq(schema.strategyTickCheckpoint.id, 1))
+      .limit(1);
+    let saved = checkpointRow
+      ? (JSON.parse(checkpointRow.stateJson) as SerializedCheckpoint)
+      : null;
+    if (saved && saved.version !== CHECKPOINT_VERSION) {
+      // Strategy definition changed (fractal mask -> ER mask): the
+      // stored trades/checkpoint belong to the old rules, so clear
+      // all four combinations and rerun from the first trading day.
+      await db.batch([
+        db.delete(schema.strategyTickTrades),
+        db.delete(schema.strategyTickCheckpoint),
+      ]);
+      saved = null;
+    } else if (!saved) {
+      // Trades without a checkpoint cannot be resumed or trusted
+      // (checkpoint and trades are written in the same batch).
+      await db.delete(schema.strategyTickTrades);
+    }
+    const startIdx = saved?.lastDay
+      ? catalogDays.findIndex((d) => d.date === saved.lastDay) + 1
+      : 0;
+    const pending = catalogDays.slice(startIdx, startIdx + args.maxDays);
+    if (pending.length === 0) {
+      return { processedDays: 0, busy: false, error: null };
+    }
+
+    const dailyRows = await db
+      .select()
+      .from(schema.bars1d)
+      .orderBy(asc(schema.bars1d.s));
+    const dailyBars: Bar[] = dailyRows.map((r) => ({
+      s: r.s,
+      day: r.tradingDay,
+      ts: r.ts,
+      contract: r.contract,
+      o: r.o,
+      h: r.h,
+      l: r.l,
+      c: r.c,
+      v: r.v,
+    }));
+    const erForDay = makeServerErLookup(dailyBars);
+
+    const plain: Record<StrategyVariant, StrategyState> = {
+      1: saved ? reviveBase(saved.plain1) : createStrategyState(),
+      2: saved ? reviveBase(saved.plain2) : createStrategyState(),
+    };
+    const masked: Record<StrategyVariant, ErMaskedStrategyState> = {
+      1: saved
+        ? {
+            base: reviveBase(saved.masked1.base),
+            erForDay,
+            variant: 1,
+            erDay: saved.masked1.erDay,
+            entryEr: saved.masked1.entryEr,
+          }
+        : createErMaskedStrategyState([], erForDay, 1),
+      2: saved
+        ? {
+            base: reviveBase(saved.masked2.base),
+            erForDay,
+            variant: 2,
+            erDay: saved.masked2.erDay,
+            entryEr: saved.masked2.entryEr,
+          }
+        : createErMaskedStrategyState([], erForDay, 2),
+    };
+
+    const deadline = Date.now() + args.budgetMs;
+    // Parallel download prefetch, sequential simulation: the simulators
+    // are stateful across days, but Drive downloads are the bottleneck.
+    // Drive's aggregate rate only saturates around ~24 concurrent
+    // downloads (measured for the bar import, which uses 24 workers);
+    // a small prefetch window leaves most of that bandwidth unused and
+    // the full-history precompute takes many times longer.
+    const PREFETCH = 24;
+    type FetchOutcome =
+      | { ok: true; outcome: Awaited<ReturnType<typeof downloadAndParseDay>> }
+      | { ok: false; error: string };
+    const fetches = new Map<number, Promise<FetchOutcome>>();
+    const controllers = new Map<number, AbortController>();
+    const startFetch = (i: number) => {
+      const target = pending[i];
+      if (!target || fetches.has(i)) return;
+      const controller = new AbortController();
+      controllers.set(i, controller);
+      fetches.set(
+        i,
+        (async (): Promise<FetchOutcome> => {
+          // Drive intermittently 403s under parallel load; retry with
+          // backoff before giving up on the day (checkpoint stays put).
+          let lastError = "未知錯誤";
+          for (let attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) {
+              await new Promise((r) => setTimeout(r, attempt * 4000));
+            }
+            if (controller.signal.aborted) {
+              return { ok: false, error: "已取消" };
+            }
+            try {
+              const outcome = await downloadAndParseDay(
+                target.date,
+                target.fileId,
+                true,
+                controller.signal,
+              );
+              return { ok: true, outcome };
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+              if (controller.signal.aborted) break;
+            }
+          }
+          return { ok: false, error: lastError };
+        })(),
+      );
+    };
+    for (let i = 0; i < Math.min(PREFETCH, pending.length); i++) startFetch(i);
+
+    let processedDays = 0;
+    let error: string | null = null;
+    let lastDay: string | null = saved?.lastDay ?? null;
+    try {
+      for (let i = 0; i < pending.length; i++) {
+        if (processedDays > 0 && Date.now() >= deadline) break;
+        // Yield Drive bandwidth to an in-progress tick-replay fetch.
+        while (tickFetchesActive > 0 && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        if (processedDays > 0 && Date.now() >= deadline) break;
+        const target = pending[i];
+        if (!target) break;
+        startFetch(i + PREFETCH);
+        const fetched = await fetches.get(i);
+        // Release the prefetched day's tick arrays once consumed; only
+        // the in-flight window (PREFETCH days) stays in memory.
+        fetches.delete(i);
+        controllers.delete(i);
+        let outcome =
+          fetched && fetched.ok ? fetched.outcome : null;
+        if (!outcome) {
+          // The catalog file id may be stale (file replaced in Drive
+          // after import): refresh it from the year folder and retry
+          // once before stopping at this day.
+          const refreshedId = await refreshCatalogFileId(db, target.date).catch(
+            () => null,
+          );
+          if (refreshedId && refreshedId !== target.fileId) {
+            outcome = await downloadAndParseDay(
+              target.date,
+              refreshedId,
+              true,
+            ).catch(() => null);
+          }
+        }
+        if (!outcome) {
+          error = `${target.date} tick 下載失敗（${fetched && !fetched.ok ? fetched.error : "未知錯誤"}），預算停在此日之前，可重試續跑。`;
+          break;
+        }
+        if (outcome.kind === "fake") {
+          error = `${target.date} tick 檔案異常（非交易日假檔案），預算停在此日之前。`;
+          break;
+        }
+        const day = outcome;
+        const epochDay = Math.floor(
+          Date.UTC(
+            Number(target.date.slice(0, 4)),
+            Number(target.date.slice(5, 7)) - 1,
+            Number(target.date.slice(8, 10)),
+          ) / 86400000,
+        );
+        const bucketS = epochDay * SESSION_MINUTES;
+        // Trades opened/closed today, keyed by combination + trade id;
+        // values are live references, persisted at their end-of-day state.
+        const changed = new Map<
+          string,
+          { variant: StrategyVariant; masked: boolean; trade: Trade }
+        >();
+        const noteChanged = (
+          variant: StrategyVariant,
+          isMasked: boolean,
+          state: StrategyState,
+        ) => {
+          const trade = state.open ?? state.trades[state.trades.length - 1];
+          if (trade) {
+            changed.set(`${variant}-${isMasked ? 1 : 0}-${trade.id}`, {
+              variant,
+              masked: isMasked,
+              trade,
+            });
+          }
+        };
+        for (let t = 0; t < day.tickTs.length; t++) {
+          const tick = {
+            ts: day.tickTs[t] ?? 0,
+            day: target.date,
+            price: day.tickP[t] ?? 0,
+            bucketS,
+          };
+          if (applyStrategyTick(plain[1], tick, 1)) noteChanged(1, false, plain[1]);
+          if (applyStrategyTick(plain[2], tick, 2)) noteChanged(2, false, plain[2]);
+          if (applyErMaskedStrategyTick(masked[1], tick)) {
+            noteChanged(1, true, masked[1].base);
+          }
+          if (applyErMaskedStrategyTick(masked[2], tick)) {
+            noteChanged(2, true, masked[2].base);
+          }
+        }
+        lastDay = target.date;
+        const checkpoint: SerializedCheckpoint = {
+          version: CHECKPOINT_VERSION,
+          lastDay,
+          plain1: serializeBase(plain[1]),
+          plain2: serializeBase(plain[2]),
+          masked1: {
+            base: serializeBase(masked[1].base),
+            erDay: masked[1].erDay,
+            entryEr: masked[1].entryEr,
+          },
+          masked2: {
+            base: serializeBase(masked[2].base),
+            erDay: masked[2].erDay,
+            entryEr: masked[2].entryEr,
+          },
+        };
+        const statements: BatchItem<"sqlite">[] = [];
+        for (const { variant, masked: isMasked, trade } of changed.values()) {
+          const row = {
+            variant,
+            masked: isMasked ? 1 : 0,
+            tradeNo: trade.id,
+            entryTs: trade.entryTs,
+            entryDay: trade.entryDay,
+            entryPrice: trade.entryPrice,
+            entryBucketS: trade.entryBucketS,
+            entryThreshold: trade.entryThreshold,
+            side: trade.side,
+            entryEr: trade.entryEr,
+            exitTs: trade.exitTs,
+            exitDay: trade.exitDay,
+            exitPrice: trade.exitPrice,
+            exitBucketS: trade.exitBucketS,
+            exitThreshold: trade.exitThreshold,
+            exitReason: trade.exitReason,
+          };
+          statements.push(
+            db
+              .insert(schema.strategyTickTrades)
+              .values(row)
+              .onConflictDoUpdate({
+                target: [
+                  schema.strategyTickTrades.variant,
+                  schema.strategyTickTrades.masked,
+                  schema.strategyTickTrades.tradeNo,
+                ],
+                set: row,
+              }),
+          );
+        }
+        statements.push(
+          db
+            .insert(schema.strategyTickCheckpoint)
+            .values({
+              id: 1,
+              lastDay,
+              stateJson: JSON.stringify(checkpoint),
+              updatedAt: Date.now(),
+            })
+            .onConflictDoUpdate({
+              target: schema.strategyTickCheckpoint.id,
+              set: {
+                lastDay,
+                stateJson: JSON.stringify(checkpoint),
+                updatedAt: Date.now(),
+              },
+            }),
+        );
+        const [first, ...rest] = statements;
+        if (first) await db.batch([first, ...rest]);
+        processedDays++;
+      }
+    } finally {
+      for (const controller of controllers.values()) controller.abort();
+    }
+    return { processedDays, busy: false, error };
+  } finally {
+    strategyPrecomputeRunning = false;
+  }
+}
+
+/**
+ * Re-resolve one date's Drive file id from its year folder (the file may
+ * have been replaced after import, leaving the catalog id stale and
+ * downloads 403ing). Updates the catalog when the id changed; returns
+ * the current id, or null when the file is not found in the folder.
+ */
+async function refreshCatalogFileId(db: Db, date: string): Promise<string | null> {
+  const year = date.slice(0, 4);
+  const root = await listDriveFolder(ROOT_FOLDER_ID);
+  const yearFolder = root.find((e) => e.name === year);
+  if (!yearFolder) return null;
+  const entries = await listDriveFolder(yearFolder.id);
+  const name = `Daily_${date.replaceAll("-", "_")}.zip`;
+  const entry = entries.find((e) => e.name === name);
+  if (!entry) return null;
+  await db
+    .update(schema.catalog)
+    .set({ fileId: entry.id, updatedAt: Date.now() })
+    .where(eq(schema.catalog.date, date));
+  return entry.id;
+}
 
 // ---------------------------------------------------------------------------
 // Drive catalog
@@ -683,10 +1301,24 @@ async function downloadAndParseDay(
   collectTicks = false,
   signal?: AbortSignal,
 ): Promise<ParsedDay | { kind: "fake" }> {
-  const res = await fetch(
+  let res = await fetch(
     `https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t`,
     { headers: { "User-Agent": UA }, signal },
   );
+  if (res.status === 403) {
+    // Some files 403 on the usercontent host (per-file quota / scan
+    // interstitial); the classic uc endpoints often still serve them.
+    res = await fetch(
+      `https://drive.google.com/uc?export=download&id=${fileId}&confirm=t`,
+      { headers: { "User-Agent": UA }, signal },
+    );
+    if (res.status === 403) {
+      res = await fetch(
+        `https://docs.google.com/uc?export=download&id=${fileId}&confirm=t`,
+        { headers: { "User-Agent": UA }, signal },
+      );
+    }
+  }
   if (!res.ok) throw new Error(`Drive download HTTP ${res.status}`);
   const zip = new Uint8Array(await res.arrayBuffer());
   // Non-trading days in recent years are tiny TAIFEX 404 HTML pages saved as

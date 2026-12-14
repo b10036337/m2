@@ -15,6 +15,20 @@
       "when": 1797137735977,
       "tag": "0002_tx_bars_and_import_catalog",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797221051675,
+      "tag": "0003_strategy_tick_precompute",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797235119052,
+      "tag": "0004_strategy_er_mask_entry_er",
+      "breakpoints": true
     }
   ]
 }

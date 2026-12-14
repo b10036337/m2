@@ -1,63 +1,19 @@
--- 台指期 Tradovate 看盤介面 — 最終資料庫 schema（2026-12-14 匯出）
--- 原始 migrations 見 code/drizzle/（0001 範本表、0002 換成本 schema）。
--- 資料庫本體未隨 push 上傳，見 EXPORT.md。
+-- 台指期 Tradovate 看盤介面 — 最終資料庫 schema（2026-12-14 匯出，最新版）
+-- 原始 migrations 見 code/drizzle/（0001 範本表、0002 catalog + 四張 K 棒表、
+-- 0003 策略逐 tick 預算表、0004 ER 遮罩 entry_er 欄）。
+-- 完整資料以 base64 分片隨 repo 上傳，見 EXPORT.md。
+-- K 棒主鍵 s = epochDay(trading_day) * 1140 + session minute offset
+-- （夜盤 0-839、日盤 840-1139）。價格為指數點數整數；量 = 成交數量(B+S)/2。
+-- strategy_tick_trades：策略一/二 × ER 遮罩關/開四組逐 tick 預算交易，
+-- masked=1 為 ER 遮罩（前一交易日日K ER20 > 0.2 才進場、只做多、原規則出場，
+-- entry_er 記錄進場時前日 ER20）；未平倉列 exit_* 為 NULL。
+-- strategy_tick_checkpoint：預算續跑檢查點（最後完成交易日 + 四組模擬器狀態）。
 
--- 每日 Daily_YYYY_MM_DD.zip 目錄，key = 檔名（交易）日期。
--- status: pending | imported | fake（非交易日假檔） | failed
-CREATE TABLE catalog (
-  date TEXT PRIMARY KEY,
-  file_id TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  contract TEXT,
-  ticks INTEGER NOT NULL DEFAULT 0,
-  bars_1m INTEGER NOT NULL DEFAULT 0,
-  volume INTEGER NOT NULL DEFAULT 0,
-  error TEXT,
-  updated_at INTEGER NOT NULL DEFAULT 0
-);
-
--- TX 近月彙整 K 棒。s = epochDay(trading_day) * 1140 + session minute offset
--- （夜盤 0-839、日盤 840-1139；1140 可被 5 與 60 整除，5分/60分桶與盤別對齊）。
--- ts = K 棒實際日曆起始 epoch ms（Asia/Taipei 牆鐘）。價格為指數點數整數。
-CREATE TABLE bars_1m (
-  s INTEGER PRIMARY KEY,
-  trading_day TEXT NOT NULL,
-  ts INTEGER NOT NULL,
-  contract TEXT NOT NULL,
-  o INTEGER NOT NULL,
-  h INTEGER NOT NULL,
-  l INTEGER NOT NULL,
-  c INTEGER NOT NULL,
-  v INTEGER NOT NULL
-);
-CREATE INDEX bars_1m_day ON bars_1m (trading_day);
-
-CREATE TABLE bars_5m (
-  s INTEGER PRIMARY KEY,
-  trading_day TEXT NOT NULL,
-  ts INTEGER NOT NULL,
-  contract TEXT NOT NULL,
-  o INTEGER NOT NULL,
-  h INTEGER NOT NULL,
-  l INTEGER NOT NULL,
-  c INTEGER NOT NULL,
-  v INTEGER NOT NULL
-);
-CREATE INDEX bars_5m_day ON bars_5m (trading_day);
-
-CREATE TABLE bars_60m (
-  s INTEGER PRIMARY KEY,
-  trading_day TEXT NOT NULL,
-  ts INTEGER NOT NULL,
-  contract TEXT NOT NULL,
-  o INTEGER NOT NULL,
-  h INTEGER NOT NULL,
-  l INTEGER NOT NULL,
-  c INTEGER NOT NULL,
-  v INTEGER NOT NULL
-);
-CREATE INDEX bars_60m_day ON bars_60m (trading_day);
-
+CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
+			id SERIAL PRIMARY KEY,
+			hash text NOT NULL,
+			created_at numeric
+		);
 CREATE TABLE bars_1d (
   s INTEGER PRIMARY KEY,
   trading_day TEXT NOT NULL,
@@ -69,4 +25,75 @@ CREATE TABLE bars_1d (
   c INTEGER NOT NULL,
   v INTEGER NOT NULL
 );
+CREATE TABLE bars_1m (
+  s INTEGER PRIMARY KEY,
+  trading_day TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  contract TEXT NOT NULL,
+  o INTEGER NOT NULL,
+  h INTEGER NOT NULL,
+  l INTEGER NOT NULL,
+  c INTEGER NOT NULL,
+  v INTEGER NOT NULL
+);
+CREATE TABLE bars_5m (
+  s INTEGER PRIMARY KEY,
+  trading_day TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  contract TEXT NOT NULL,
+  o INTEGER NOT NULL,
+  h INTEGER NOT NULL,
+  l INTEGER NOT NULL,
+  c INTEGER NOT NULL,
+  v INTEGER NOT NULL
+);
+CREATE TABLE bars_60m (
+  s INTEGER PRIMARY KEY,
+  trading_day TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  contract TEXT NOT NULL,
+  o INTEGER NOT NULL,
+  h INTEGER NOT NULL,
+  l INTEGER NOT NULL,
+  c INTEGER NOT NULL,
+  v INTEGER NOT NULL
+);
+CREATE TABLE catalog (
+  date TEXT PRIMARY KEY,
+  file_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  contract TEXT,
+  ticks INTEGER NOT NULL DEFAULT 0,
+  bars_1m INTEGER NOT NULL DEFAULT 0,
+  volume INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE strategy_tick_trades (
+  variant INTEGER NOT NULL,
+  masked INTEGER NOT NULL,
+  trade_no INTEGER NOT NULL,
+  entry_ts INTEGER NOT NULL,
+  entry_day TEXT NOT NULL,
+  entry_price INTEGER NOT NULL,
+  entry_bucket_s INTEGER NOT NULL,
+  entry_threshold REAL NOT NULL,
+  side TEXT NOT NULL,
+  exit_ts INTEGER,
+  exit_day TEXT,
+  exit_price INTEGER,
+  exit_bucket_s INTEGER,
+  exit_threshold REAL,
+  exit_reason TEXT, entry_er REAL,
+  PRIMARY KEY (variant, masked, trade_no)
+);
+CREATE TABLE strategy_tick_checkpoint (
+  id INTEGER PRIMARY KEY,
+  last_day TEXT,
+  state_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX bars_1m_day ON bars_1m (trading_day);
+CREATE INDEX bars_5m_day ON bars_5m (trading_day);
+CREATE INDEX bars_60m_day ON bars_60m (trading_day);
 CREATE INDEX bars_1d_day ON bars_1d (trading_day);

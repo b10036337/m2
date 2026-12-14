@@ -1,4 +1,4 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, primaryKey, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 // One row per Daily_YYYY_MM_DD.zip found in the public TaifexRPT Drive folder,
 // keyed by the filename (trading) date. status: pending | imported | fake | failed.
@@ -38,3 +38,49 @@ export const bars1m = barTable("bars_1m");
 export const bars5m = barTable("bars_5m");
 export const bars60m = barTable("bars_60m");
 export const bars1d = barTable("bars_1d");
+
+// Precomputed tick-by-tick strategy trades for live daily mode: all four
+// combinations (variant 1/2 x ER mask off/on) simulated server-side
+// over every imported trading day's ticks with daily MA5/MA10/MA20, so
+// live markers/list/stats are tick-judged （站上/跌破以 TICK 判定）
+// instead of a bar-close simulation. masked=1 is the ER mask: long
+// only, entries allowed only when the previous trading day's daily
+// ER20 > 0.2 (stored per trade in entry_er); exits follow the plain
+// variant rules. trade_no is the simulator's trade id within its
+// combination; the open trade's row has null exit fields until it
+// closes.
+export const strategyTickTrades = sqliteTable(
+  "strategy_tick_trades",
+  {
+    variant: integer("variant").notNull(),
+    masked: integer("masked").notNull(),
+    tradeNo: integer("trade_no").notNull(),
+    entryTs: integer("entry_ts").notNull(),
+    entryDay: text("entry_day").notNull(),
+    entryPrice: integer("entry_price").notNull(),
+    entryBucketS: integer("entry_bucket_s").notNull(),
+    entryThreshold: real("entry_threshold").notNull(),
+    side: text("side", { enum: ["long", "short"] }).notNull(),
+    // ER-masked trades only: previous trading day's daily ER20 at entry
+    // (always > 0.2); null for the unmasked combinations.
+    entryEr: real("entry_er"),
+    exitTs: integer("exit_ts"),
+    exitDay: text("exit_day"),
+    exitPrice: integer("exit_price"),
+    exitBucketS: integer("exit_bucket_s"),
+    exitThreshold: real("exit_threshold"),
+    exitReason: text("exit_reason", { enum: ["signal"] }),
+  },
+  (t) => [primaryKey({ columns: [t.variant, t.masked, t.tradeNo] })],
+);
+
+// Resumable precompute checkpoint (single row, id = 1): the last trading
+// day fully simulated and the four simulators' serialized state after
+// it, so chunked precompute calls continue exactly where they stopped
+// and new trading days append without recomputing history.
+export const strategyTickCheckpoint = sqliteTable("strategy_tick_checkpoint", {
+  id: integer("id").primaryKey(),
+  lastDay: text("last_day"),
+  stateJson: text("state_json").notNull(),
+  updatedAt: integer("updated_at").notNull().default(0),
+});
