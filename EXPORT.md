@@ -5,26 +5,42 @@
 slug `tai-zhi-qi-tradovate-kan-pan-jie-mian`，platformVersion 33）
 版本：skpplus01/m1 v24 ＋ 策略一遮罩過濾 ＋ MAX(MA5,MA10)／MIN(MA5,MA10)
 
-## ⚠️ 資料庫未隨 push 上傳
+## 資料庫：base64 分片隨 push 上傳
 
-`app.db` 約 250MB，gzip dump 約 49MB 且為 binary，超過 GitHub
-push-files 限制（單次快照 ≤16MiB、僅 UTF-8 文字、無 binary），
-因此本次 push **不含資料庫本體**，不要把本 repo 當成資料已備份。
-`data/` 只放 `schema.sql`（最終 schema）與 `manifest.json`（覆蓋與列數）。
+完整 DB dump（`database.sql.gz`，`sqlite3 .dump | gzip -9`，同 m1 格式）
+為 49,124,987 bytes，binary 無法直接以 push-files 上傳（≤16MiB UTF-8），
+因此 base64 編碼（`base64 -w 76`）後切成 17 片文字檔隨 repo 上傳
+（11.5MB 與 7.5MB 分片曾被 push 伺服器以 HTTP 413 拒絕，故每片 ≤4MB）：
 
-還原資料二選一：
+- `data/database.sql.gz.b64.part01` ～ `part16`：各 4,000,000 bytes
+- `data/database.sql.gz.b64.part17`：2,361,826 bytes
+- `database.sql.gz` SHA256：
+  `45197dedacf4402241347cf33ee5272fae481780e03ba1f7044ddd0b4b32a7ec`
+- 每片大小與 SHA256 見 `data/manifest.json` 的 `database.parts`。
 
-1. **由 Drive 重建（建議，程式已內建）**：還原 code 後呼叫 server action
-   `importData`，它會掃描公開 Drive 資料夾 TaifexRPT
-   （root folder id `1mLvxQdqEQUty9EOeUQ33BoQcqxToM-SE`，寫在
-   `code/server/src/actions.ts` 的 `ROOT_FOLDER_ID`，公開資料夾、免憑證），
-   下載每日 `Daily_YYYY_MM_DD.zip`，解析 TX 近月逐筆成交並彙整
-   1分/5分/60分/日K 寫入資料庫。可分批續跑（`budgetMs`/`maxFiles`），
-   新到舊匯入；全期約 2.5GB、Drive 聚合約 2.2MB/s，約需 20 分鐘以上，
-   介面開啟時會自動續跑並顯示進度。非交易日假檔（<1KB、非 PK zip）
-   自動標記 fake 跳過。
-2. **另行傳輸 app.db**：由原環境複製 `app.db`（SQLite）到還原環境的
-   artifact 資料目錄，列數應與下方 manifest 一致。
+### 還原資料庫（分片）
+
+```bash
+# 在 repo 根目錄執行
+cat data/database.sql.gz.b64.part* | base64 -d > database.sql.gz
+sha256sum database.sql.gz
+# 應為 45197dedacf4402241347cf33ee5272fae481780e03ba1f7044ddd0b4b32a7ec
+gunzip -c database.sql.gz | sqlite3 app.db
+sqlite3 app.db "SELECT count(*) FROM bars_1d;"   # 應為 3906
+```
+
+將產生的 `app.db` 放到還原環境的 artifact 資料目錄即可。
+快照以 `VACUUM INTO` 取得，`PRAGMA integrity_check` 為 ok，
+列數與下方表格一致。
+
+### 替代方式：由 Drive 重建
+
+不用分片時也可呼叫 server action `importData` 由公開 Drive 資料夾
+TaifexRPT（root folder id `1mLvxQdqEQUty9EOeUQ33BoQcqxToM-SE`，寫在
+`code/server/src/actions.ts` 的 `ROOT_FOLDER_ID`，免憑證）重新下載解析
+每日 `Daily_YYYY_MM_DD.zip` 彙整 K 棒；可分批續跑（`budgetMs`/`maxFiles`），
+全期約 2.5GB、Drive 聚合約 2.2MB/s，約需 20 分鐘以上。
+非交易日假檔（<1KB、非 PK zip）自動標記 fake 跳過。
 
 ## 資料表與列數（2026-12-14 getStatus 實測）
 
@@ -53,8 +69,8 @@ Schema 見 `data/schema.sql`；原始 migrations 在 `code/drizzle/`
 2. 依 `code/package.json` 安裝相依（React 19、TanStack Query、
    Drizzle ORM、Recharts、Zod、Tailwind 4；`@hatch/space-sdk` 為
    Muse runtime 套件）。
-3. 建置 artifact；首次開啟後呼叫 `importData` 重建資料（或放入既有
-   `app.db`）。`importData` 參數：`{budgetMs, maxFiles, refreshCatalog}`，
+3. 建置 artifact；依上節分片還原 `app.db` 放入資料目錄
+   （或首次開啟後呼叫 `importData` 由 Drive 重建）。`importData` 參數：`{budgetMs, maxFiles, refreshCatalog}`，
    全量重建可用 `budgetMs: 480000, maxFiles: 5000, refreshCatalog: true`
    反覆呼叫直到 catalog pending = 0。
 4. 驗證：`getStatus` 應回覆蓋 2011-01-03～2026-12-11、3,906 交易日與
@@ -74,7 +90,7 @@ Schema 見 `data/schema.sql`；原始 migrations 在 `code/drizzle/`
 
 ## 未包含項目
 
-- `app.db`／資料庫 dump（見上，binary 且過大）
+- `app.db` 本體與未編碼的 `database.sql.gz`（binary；已以 base64 分片包含，見上）
 - `node_modules/`、建置產物（`client/dist/`、`.space-build/`）、
   icon 圖片（binary）、audit 截圖
 - 任何密鑰／憑證：原始碼不含 token；Drive 資料夾為公開讀取。

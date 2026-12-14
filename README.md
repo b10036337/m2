@@ -8,9 +8,11 @@ Google Drive 資料夾 TaifexRPT（每日 `Daily_YYYY_MM_DD.zip` 逐筆成交檔
 伺服器端下載解析後彙整為日K／60分／5分／1分 K 棒存入 SQLite；
 逐筆回測時按日即時下載解析 tick，不預存全期 tick。
 
-> ⚠️ 資料庫本體**未**隨本次 push 上傳（約 250MB，gzip dump 約 49MB 且為
-> binary，超過 GitHub push-files 的 16MiB UTF-8／無 binary 限制）。
-> `data/` 只含 schema 與 manifest；還原方式見 [EXPORT.md](EXPORT.md)。
+> 資料庫完整 dump（`database.sql.gz`，49,124,987 bytes，
+> SHA256 `45197ded…b32a7ec`）以 base64 切成 17 片
+> `data/database.sql.gz.b64.part01`～`part17` 隨 repo 上傳。
+> 還原：`cat data/database.sql.gz.b64.part* | base64 -d > database.sql.gz`
+> 後驗證 SHA256 再匯入 SQLite，詳見 [EXPORT.md](EXPORT.md)。
 
 ## 功能現況
 
@@ -49,7 +51,8 @@ Google Drive 資料夾 TaifexRPT（每日 `Daily_YYYY_MM_DD.zip` 逐筆成交檔
 code/          完整原始碼（client/ server/ drizzle/ 設定檔 DATA-PLAN.md）
 data/
   schema.sql       資料庫最終 schema（catalog + 四張 K 棒表）
-  manifest.json    資料覆蓋、列數、來源與還原參數
+  manifest.json    資料覆蓋、列數、來源、dump 大小/SHA256 與分片清單
+  database.sql.gz.b64.part01..17   完整 DB dump 的 base64 分片
 README.md      本檔（規格與現況）
 EXPORT.md      還原說明
 SHA256SUMS     全部檔案 SHA256（不含 SHA256SUMS 本身）
